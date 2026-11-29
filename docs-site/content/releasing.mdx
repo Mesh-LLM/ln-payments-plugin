@@ -1,0 +1,71 @@
+---
+title: Releasing
+description: CI, tagged release archives and the version checklist.
+---
+
+# Releasing
+
+Two GitHub Actions workflows ship in the repository.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every pull request and push to `main`, on
+`ubuntu-latest`, `macos-latest` and `windows-latest`:
+
+1. `just check` — formatting and Clippy.
+2. `just test` — the full workspace suite, serially.
+3. `just package` — release binary and installable archive.
+4. Install via the mesh-llm plugin-manager, from the packaged archive and from
+   a GitHub release. macOS runners check the published release asset with an
+   authenticated download instead (shared runner IPs exhaust GitHub's
+   anonymous API limit).
+
+## Release
+
+`.github/workflows/release.yml` triggers on a `v*` tag (or manual dispatch,
+or pull requests that touch the workflow or the Justfile — those exercise
+packaging only; publishing stays tag-only). The tag must match the workspace
+version in `Cargo.toml` or the run fails. Four targets are built:
+
+| Target | Runner | Archive |
+| --- | --- | --- |
+| `aarch64-apple-darwin` | `macos-15` | `.tar.gz` |
+| `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | `.tar.gz` |
+| `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | `.tar.gz` |
+| `x86_64-pc-windows-msvc` | `windows-2022` | `.zip` |
+
+Each target runs `just check`, `just test` and `just package`, verifies the
+host triple, smoke-tests the extracted archive (`--manifest` runs and
+`plugin.toml` exists), and uploads the archive with a `.sha256`. On a tag, the
+`publish` job re-verifies the checksums and publishes the exact tested
+archives to the GitHub release `v<version>`.
+
+Archives follow the layout `mesh-llm plugins install` expects:
+`pay-lightning-v<version>-<target>.tar.gz` (`.zip` on Windows) with a
+`pay-lightning/` root holding the executable, `plugin.toml`,
+`plugin-manifest.json` and the README.
+
+## Checklist for a release
+
+1. Bump the version in `Cargo.toml` (`[workspace.package]`) and
+   `crates/mesh-llm-pay-lightning/plugin.toml` together — the current version
+   is `0.1.2`.
+2. Commit, then push the tag: `git tag v0.1.3 && git push origin v0.1.3`.
+3. Watch the Release workflow; all four targets must go green.
+4. Confirm the release page lists one archive and one `.sha256` per target.
+
+## What commonly goes wrong
+
+- **Tag/version mismatch.** The workflow compares the tag against the
+  workspace version and fails early.
+- **Parallel tests.** CI runs `just test` serially, like the Justfile; do not
+  "fix" it to run in parallel.
+- **Checksum mismatch at publish.** The publish job runs
+  `sha256sum -c` against the checksums produced at packaging; archives are
+  never re-built for publish.
+
+## Authoritative files
+
+- [`.github/workflows/ci.yml`](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/.github/workflows/ci.yml)
+- [`.github/workflows/release.yml`](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/.github/workflows/release.yml)
+- [`Justfile`](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/Justfile)

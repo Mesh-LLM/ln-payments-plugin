@@ -98,3 +98,7 @@ mesh-llm plugins install --archive dist/pay-lightning-v0.1.2-<target>.tar.gz \
 
 See the [plugin reference](crates/mesh-llm-pay-lightning/README.md) for explicit
 wallet bindings, configuration and settlement behavior.
+
+The same guidance is published as a browsable site in
+[docs-site](docs-site/). Run `npm run dev` in that directory to browse it
+locally, or `npm run build` to produce the static output.

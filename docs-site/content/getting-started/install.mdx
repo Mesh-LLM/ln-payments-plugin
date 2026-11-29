@@ -1,0 +1,115 @@
+---
+title: Install into mesh-llm
+description: Zero-config install with a wallet provider, or an explicit operator binding.
+---
+
+# Install into mesh-llm
+
+Requires mesh-llm with plugin payment support (`b63cea23c` or later; v0.78.0
+and earlier are not supported). Binary packages are published on
+[GitHub Releases](https://github.com/Mesh-LLM/ln-payments-plugin/releases).
+
+Install `pay-lightning` together with **one** wallet provider:
+
+```sh
+mesh-llm plugins install Mesh-LLM/lexe-wallet-plugin Mesh-LLM/ln-payments-plugin
+# Alternatively:
+mesh-llm plugins install Mesh-LLM/nwc-wallet-plugin Mesh-LLM/ln-payments-plugin
+```
+
+Install both plugins **before starting the node**. The host connects
+`pay-lightning` to the running wallet provider; without one, payment
+operations are unavailable (free inference needs no wallet).
+
+## What zero-config gives you
+
+Installing is the consent step. The package manifest asks the host for three
+things, granted with no `[[plugin]]` stanza:
+
+- a `wallet.v1` operation binding named `wallet`,
+- the exchange hook,
+- peer-block permission.
+
+On first use the host binds the single running wallet plugin and stays with
+it. Two running wallet plugins are refused until the operator names one
+explicitly. First wallet adoption is allowed by default
+(`allow_wallet_provisioning` defaults to `true`).
+
+State lives under `~/.mesh-llm/payments/` by default: `payment.json` (created
+with non-spending defaults), the ledger, `wallet-provider.json`, and
+`wallets/<wallet plugin>/` as the wallet's data directory — the same layout as
+built-in payments, so an existing wallet is found again.
+
+## Sell inference
+
+Start `mesh-llm --model <model>`, then set the model's prices in millisatoshis
+per million tokens:
+
+```sh
+mesh-llm plugins call pay-lightning control --input \
+  '{"command":"set_pricing","model":"<model>","value":{"input_msat_per_million":1000,"output_msat_per_million":1000}}'
+```
+
+Buyers pay a deposit before inference. The final bill uses backend-reported
+usage. Requests without a valid payment ticket receive `402 Payment Required`.
+
+## Buy inference
+
+Start `mesh-llm client --join <token>`, then enable spending with a daily
+budget in millisatoshis:
+
+```sh
+mesh-llm plugins call pay-lightning control --input \
+  '{"command":"policy","value":{"mode":"automatic","daily_budget_msat":600000}}'
+```
+
+The default policy is `free_only`: a fresh install does not authorize
+spending. The daily budget is not a per-request limit.
+
+## Explicit operator binding (optional)
+
+A `[[plugin]]` entry overrides the zero-config behavior: the three settings in
+the host's initialize handshake (`settings_json`), and a named provider
+binding:
+
+```toml
+[[plugin]]
+name = "pay-lightning"
+settings = { config_path = "/absolute/payment/config.json", wallet_binding = "wallet", allow_wallet_provisioning = false }
+allow_peer_blocks = true
+
+[[plugin.operation_bindings]]
+name = "wallet"
+provider = "lexe-wallet"
+profile = "default"
+setup_operation = "wallet_open"
+setup_input_json = '{"directory":"/absolute/existing/wallet-state"}'
+operations = ["wallet_balance", "wallet_transactions", "wallet_create_invoice", "wallet_pay", "wallet_lookup", "wallet_wait_for_payment", "wallet_wait_for_arrival"]
+```
+
+A named binding exclusively selects one provider and fixes the open payload;
+the utility then cannot supply an open directory. The host alone launches and
+supervises the wallet — killing the utility does not kill that wallet.
+
+`config_path` points to a separate payment JSON file whose exact fields are
+listed in [Configuration](/configuration/#the-payment-config-file).
+
+## What commonly goes wrong
+
+- **No wallet provider running.** Payment operations are unavailable; start
+  the wallet plugin (or install one) and restart.
+- **Two wallet plugins running.** The automatic bind is refused until you name
+  one with `wallet_binding` or a `[[plugin.operation_bindings]]` entry.
+- **Replacing funded wallet state to change the pinned wallet identity.** Do
+  not do this. The utility pins `wallet_id`, `provider` and `network` in the
+  ledger directory and refuses a changed identity or a non-mainnet wallet.
+- **Installing or inspecting the manifest opens a wallet.** It never does:
+  installing a package or running `--manifest` has no wallet side effects.
+
+## Where the authoritative details live
+
+- Root [`README.md`](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/README.md)
+- The plugin reference:
+  [`crates/mesh-llm-pay-lightning/README.md`](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/crates/mesh-llm-pay-lightning/README.md)
+- Exact control inputs:
+  [`crates/mesh-llm-payments-types/src/control.rs`](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/crates/mesh-llm-payments-types/src/control.rs)

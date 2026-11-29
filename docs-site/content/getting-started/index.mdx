@@ -1,0 +1,70 @@
+---
+title: Build and test
+description: Build, check, test and package pay-lightning offline with just.
+---
+
+# Build and test
+
+Everything runs offline with [just](https://github.com/casey/just) from the
+repository root — no wallet services are contacted and no funds move.
+
+```sh
+just check                # formatting and Clippy
+just test                 # full workspace tests, run serially
+just package              # release binary and installable archive in dist/
+```
+
+`just check` runs `cargo fmt --all --check` and
+`cargo clippy --workspace --all-targets --all-features -- -D warnings`.
+`just test` runs `cargo test --workspace --all-features -- --test-threads=1`;
+`--all-features` pulls in the `offline-mock` fixtures, and the suite is run
+serially because it is flaky in parallel.
+
+## What the tests cover
+
+Tests cover synthetic payment settlement and recovery, the installed
+utility's host RPC setup, startup delay, `SIGKILL` and identity pin reuse, and
+the install flow through the packaged archive. The opt-in `offline-mock`
+binary uses signed synthetic invoices and an explicit shared file network; its
+`MESH_LLM_OFFLINE_WALLET_CHILD` mode serves only `wallet.v1` for legacy
+subprocess adapter tests. The installed utility does not use that child
+adapter.
+
+These tests do not establish live QUIC/inference performance, automatic
+install and binding, wallet setup UX, migration, removal UX or cross-platform
+installed behavior. Synthetic children are one backend under different names,
+not two independently implemented real providers.
+
+## Package an installable archive
+
+`just package` builds the release binary and stages `dist/pay-lightning/`:
+
+| File | What it is |
+| --- | --- |
+| `pay-lightning` | The plugin executable (`--target`-suffixed on Windows) |
+| `plugin.toml` | `name = "pay-lightning"` plus the workspace version |
+| `plugin-manifest.json` | Written by `pay-lightning --manifest`: the wallet binding, hook and permission requests |
+| `README.md` | The crate README, shipped verbatim |
+
+It then archives that directory as
+`dist/pay-lightning-v<version>-<target>.tar.gz` (`.zip` on Windows) and prints
+its SHA-256. Install a local archive with:
+
+```sh
+mesh-llm plugins install --archive dist/pay-lightning-v0.1.2-<target>.tar.gz \
+    --name pay-lightning --version 0.1.2
+```
+
+## What commonly goes wrong
+
+- **Tests hang or interleave.** The suite is serial-only (`--test-threads=1`);
+  the Justfile says so because it is flaky in parallel.
+- **"Too many open files" on macOS.** Raise the limit with
+  `ulimit -n 8192` before the full suite.
+- **Stale `target/` or `dist/`.** Remove them after validation.
+
+## Authoritative commands
+
+`just check`, `just test`, `just build` and `just package` are defined in the
+repository [`Justfile`](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/Justfile).
+CI runs the same commands on every pull request — see [Releasing](/releasing/).

@@ -1,0 +1,84 @@
+---
+title: Mesh ln-payments plugin
+description: Lightning payments for mesh-llm — pricing, spending policy, deposits and settlement, with a separate wallet plugin moving the money.
+---
+
+# Introducing the pay-lightning plugin
+
+> **Warning — not ready for use.** The repository is marked *WIP, do not use*.
+> Micropayments in mesh-llm are in developer preview: use caution and small
+> amounts only, with your own wallet and funds. Wallet implementations,
+> including the Lexe wallet, are examples that are still being explored, and
+> mainnet settlement was last exercised in September 2026 against a retired
+> version of the protocol. Read
+> [`docs/lightning-payments.md`](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/docs/lightning-payments.md)
+> before trusting any of this with money.
+
+The `pay-lightning` plugin adds Lightning payments to
+[mesh-llm](https://github.com/Mesh-LLM/mesh-llm): model pricing, a spending
+policy, admission deposits, token-metered settlement and a durable ledger.
+A separately installed [wallet plugin](/architecture/#the-wallet-seam) owns the
+provider-specific Lightning node access, so the payment logic never links a
+wallet SDK.
+
+Both peers in a paid exchange install `pay-lightning` and talk the `pay.ln.v1`
+protocol over the mesh connection. Payment operations are not MCP tools: the
+operator drives them through the node's local API with
+`mesh-llm plugins call pay-lightning control --input '{...}'`.
+
+## The shortest useful example
+
+Install `pay-lightning` together with **one** wallet provider, before starting
+the node:
+
+```sh
+mesh-llm plugins install Mesh-LLM/lexe-wallet-plugin Mesh-LLM/ln-payments-plugin
+# Alternatively:
+mesh-llm plugins install Mesh-LLM/nwc-wallet-plugin Mesh-LLM/ln-payments-plugin
+```
+
+To sell inference, start `mesh-llm --model <model>` and set prices in
+millisatoshis per million tokens:
+
+```sh
+mesh-llm plugins call pay-lightning control --input \
+  '{"command":"set_pricing","model":"<model>","value":{"input_msat_per_million":1000,"output_msat_per_million":1000}}'
+```
+
+To buy inference, start `mesh-llm client --join <token>` and enable spending
+with a daily budget in millisatoshis:
+
+```sh
+mesh-llm plugins call pay-lightning control --input \
+  '{"command":"policy","value":{"mode":"automatic","daily_budget_msat":600000}}'
+```
+
+Buyers pay a deposit before inference; the final bill uses backend-reported
+usage. Requests without a valid payment ticket receive `402 Payment Required`.
+A fresh install authorizes no spending at all: the default policy is
+`free_only`.
+
+## What the plugin does internally
+
+The workspace splits the work across four crates:
+
+| Crate | Purpose |
+| --- | --- |
+| `mesh-llm-wallet` | Wallet contract and plugin server |
+| `mesh-llm-payments-types` | Payment protocol and ledger types |
+| `mesh-llm-payments` | Ledger, pricing, policy and settlement |
+| `mesh-llm-pay-lightning` | Plugin executable |
+
+The host keeps the transport, the backend connection and the authoritative
+usage report; `pay-lightning` owns pricing, policy, the ledger, tickets,
+invoices and reconciliation; the wallet plugin owns actual money movement.
+See [Architecture](/architecture/) for the payment flow, and
+[Configuration](/configuration/) for every command, option and default.
+
+## Learn
+
+- [Build and test](/getting-started/)
+- [Install into mesh-llm](/getting-started/install/)
+- [Configure prices, policy and the operator commands](/configuration/)
+- [Read the payment flow and protocol rules](/architecture/)
+- [Cut a release](/releasing/)

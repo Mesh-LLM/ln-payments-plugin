@@ -1,0 +1,128 @@
+---
+title: Configuration
+description: The payment config file, spending policy, pricing and every control command.
+---
+
+# Configuration
+
+`pay-lightning` needs almost no configuration to run: with no settings it uses
+`~/.mesh-llm/payments/` and authorizes no spending (`free_only`). Everything
+below is optional. The default policy means a fresh install cannot spend; the
+config file cannot enable spending either — the policy is ledger state the
+operator sets through the `control` command.
+
+## The payment config file
+
+The config is a JSON file. With no `config_path` setting it is
+`config.json` inside the plugin data dir, created on first run with
+non-spending defaults; the host can also pass a path via the generic plugin
+config environment (`MESH_LLM_PLUGIN_CONFIG`, or `config.json` under
+`MESH_LLM_PLUGIN_DATA_DIR`). Loading never opens a wallet or ledger, and the
+payments directory is created owner-only (`0700`) on Unix.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `data_dir` | absolute path | required | Isolated plugin state: the ledger and wallet seeds live under it. Relative paths are refused. |
+| `prices` | map of model → [Pricing](#pricing) | `{}` | What this seller charges per model. |
+| `buy_prices` | map of model → Pricing | `{}` | Caps a seller's per-model rates when buying; buying is still decided by the policy alone. |
+| `buy_peers` | list of peer IDs | `[]` | Exact authenticated peer IDs of sellers this node will pay. A listed seller is handshaken eagerly on peer-up. |
+| `cap_msat` | integer | `0` | When non-zero, lowers the admission cap below the daily budget. |
+| `policy` | object | `{"mode":"free_only"}` | Spending policy; see below. |
+| `timing_log` | absolute path | none | Optional diagnostic log; must be absolute. |
+| `error_log` | absolute path | none | Optional diagnostic log; must be absolute. |
+
+Unknown fields are refused (`deny_unknown_fields`). For example:
+
+```json
+{
+  "data_dir": "/absolute/payment/ledger",
+  "prices": {}, "buy_prices": {}, "buy_peers": [], "cap_msat": 0,
+  "policy": {"mode": "free_only"}
+}
+```
+
+**Build defaults are not spending policy.** Compiling the payment
+infrastructure — which every default build, including releases, does — does
+not enable spending or supply an operational wallet. Paying requires a usable
+wallet, `mode: "automatic"` and a positive `daily_budget_msat`.
+
+### Policy
+
+`policy.mode` accepts exactly two values:
+
+| Mode | Default | Behavior |
+| --- | --- | --- |
+| `free_only` | yes | Never authorizes spending. |
+| `automatic` | — | Pays within `daily_budget_msat`. Requires a positive budget, or loading fails with *"automatic payments require a positive daily budget"*. |
+
+The budget is a **daily** budget, not a per-request cap: an admission's
+`max_total_msat` is the budget left for the day, so one request may spend all
+of it.
+
+### Pricing
+
+Each entry in `prices` and `buy_prices` has:
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `input_msat_per_million` | integer | required | Millisatoshis per million prompt tokens. |
+| `output_msat_per_million` | integer | required | Millisatoshis per million completion tokens. |
+| `cache_discount_percent` | integer | `0` | Percentage off reported cached input only. |
+
+## The operator control surface
+
+All commands run against the running node's local API (default port `3131`;
+add `--port <api port>` when it differs):
+
+```sh
+mesh-llm plugins call pay-lightning control --input '{"command":"balance"}'
+mesh-llm plugins call pay-lightning control --input '{"command":"transactions","limit":20}'
+```
+
+The command tag is `command`, snake_case, and unknown fields are refused.
+Exact inputs are defined in
+[`crates/mesh-llm-payments-types/src/control.rs`](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/crates/mesh-llm-payments-types/src/control.rs):
+
+| Command | Input | Meaning |
+| --- | --- | --- |
+| `balance` | — | Wallet balance. |
+| `transactions` | `limit` | Recent wallet transactions, bounded by `limit`. |
+| `inspect_invoice` | `invoice` | Inspect a BOLT11 invoice. |
+| `fund` | `amount_msat` (optional) | Create an invoice to fund the wallet. |
+| `send` | `invoice`, `amount_msat` (optional), `max_fee_msat` | Pay an invoice. |
+| `pending` | — | Pending requests. |
+| `policy` | `value` (optional) | Show or set the spending policy. |
+| `pricing` | — | Show current pricing. |
+| `set_pricing` | `model`, `value` | Set one model's pricing (`null` clears it). |
+| `set_cache_discount` | `model`, `percent` | Patch only the cached-input discount of a priced model. |
+| `min_payment` | `value_msat` (optional) | Show or set the minimum Lightning payment in msat (default 1 sat): the amount a smaller positive final is raised to, and the largest seller minimum this node pays. |
+| `admission_deposit` | `value_msat` (optional), `reset` (optional) | Show or set the node-wide admission deposit (default: the minimum payment, never below it). `reset: true` makes it follow the minimum payment again. Shows per-model deposits too. |
+| `set_model_admission_deposit` | `model`, `value_msat` | Set one priced model's deposit, or return it to the node-wide deposit. |
+| `blocked` | — | Peers refused paid inference for recorded debt (ledger-only). |
+| `unblock` | `peer` | Forgive a blocked peer's debt; full endpoint ID or a unique prefix of at least eight characters. |
+| `unpin` | — | Forget which wallet backs this ledger so a different wallet plugin can be used. Refused while any payment could still settle in the pinned wallet or while the wallet is open. |
+
+## What commonly goes wrong
+
+- **Nothing spends after install.** That is `free_only` working as intended.
+  Set an automatic policy with a positive budget to enable buying.
+- **`automatic` policy rejected.** The budget must be present and positive.
+- **Relative paths rejected.** `data_dir`, `timing_log` and `error_log` must
+  be absolute.
+- **Unknown fields rejected.** The config and every command input refuse
+  fields they do not know.
+- **A peer stays blocked.** Blocked status is ledger-only; pay the final
+  invoices or use `unblock` with a long-enough prefix of the endpoint ID.
+- **Editing `payment.json` while the node runs.** Policy, pricing, deposits
+  and pins set through `control` are ledger state; the file is created once
+  with defaults and an existing file wins on later loads. Restart after hand
+  edits.
+
+## Where the authoritative options live
+
+- Config struct:
+  [`crates/mesh-llm-pay-lightning/src/config.rs`](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/crates/mesh-llm-pay-lightning/src/config.rs)
+- Commands and policy:
+  [`crates/mesh-llm-payments-types/src/control.rs`](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/crates/mesh-llm-payments-types/src/control.rs)
+- Pricing and fee rules:
+  [`crates/mesh-llm-payments-types/src/pricing.rs`](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/crates/mesh-llm-payments-types/src/pricing.rs)

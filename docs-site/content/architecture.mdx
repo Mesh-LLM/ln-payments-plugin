@@ -1,0 +1,166 @@
+---
+title: Architecture
+description: Crates, the wallet seam, the pay.ln.v1 payment flow and the protocol rules.
+---
+
+# Architecture
+
+`pay-lightning` is a standalone payments utility and its admission/settlement
+engine. Mesh owns the generic authenticated transport, admission hooks and the
+authoritative terminal usage report; the utility owns pricing, policy, the
+durable ledger, tickets, invoices and reconciliation. A separately installed
+`wallet.v1` plugin owns provider-specific wallet access. The host does not
+link these crates, the ledger, the payment types or the wallet abstraction,
+and payment operations are not MCP tools.
+
+## Crates
+
+| Crate | Purpose |
+| --- | --- |
+| `mesh-llm-wallet` | Provider-neutral wallet traits, validated BOLT11 invoices and durable provider pins |
+| `mesh-llm-payments-types` | Pricing, invoice lifetimes, wire messages and request terms |
+| `mesh-llm-payments` | Integer-msat ledger, spending authorization, deposits, settlement and recovery |
+| `mesh-llm-pay-lightning` | The installed plugin executable |
+
+## The wallet seam
+
+The installed executable runs with `run_bound`: it reaches wallets through the
+host-owned wallet binding named in its settings, never a wallet SDK. A named
+`[[plugin.operation_bindings]]` entry exclusively selects one provider and
+fixes the open payload. The host launches and supervises the wallet; killing
+the utility does not kill that wallet.
+
+Setup tolerates provider-startup ordering by retrying only requests the host
+reports were not dispatched, for a bounded 90-second window. A provider error
+or uncertain setup fails closed. Repeated successful setup must be idempotent.
+A provider restart invalidates the utility's handle; the utility re-runs setup
+once (re-checking the pinned wallet identity) and retries the refused
+operation, including `wallet_pay`, because the host refused it before anything
+reached the provider. A second refusal fails closed.
+
+Before starting its engine, the utility pins `wallet_id`, `provider` and
+`network` in the ledger directory. A changed identity or a non-mainnet wallet
+is refused. The pin's historical `plugin` field records the **provider
+binding name**. Installing a package or inspecting `--manifest` never opens a
+wallet.
+
+## The payment flow
+
+Both peers install `pay-lightning` and communicate on the `pay.ln.v1` channel.
+Their wallet plugins may have different names. The channel's messages are
+`hello`, `quote`, `admission`, `paid`, `ready`, `settlement`, `recover`,
+`abandoned` and `deposit_failed`. The settled protocol rules documented in
+[`docs/lightning-payments.md`](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/docs/lightning-payments.md)
+still apply:
+
+1. The payer selects a provider and sends a `Request` with its request ID, the
+   exact model, the advertised pricing and the ordinary OpenAI request. The
+   payer's daily admission policy is local and never leaves the payer; there
+   is no quote round trip.
+2. The provider resolves the backend serving the model and asks the payments
+   engine to admit the request at its current prices. Admission is refused
+   only when the peer already has **three distinct issued and unpaid final
+   invoices**.
+3. The provider replies `Admission` with frozen terms. Unless the peer is in
+   the provider's trust cache, the terms carry a deposit invoice — a flat
+   deposit, **1 sat by default**, applied against the final bill, not an extra
+   fee.
+4. The payer validates the terms against its request and its local policy,
+   durably authorizes them, and pays any deposit. The provider waits for the
+   deposit to settle in its own wallet before any backend work starts.
+5. The provider forwards the request unchanged and streams the response back.
+   Usage is read from the backend's own response; stream chunks are never
+   counted as tokens.
+6. On completion the provider sends `Settlement`: the reported usage, the bill
+   (prompt tokens at the input rate + completion tokens at the output rate),
+   the deposit applied and — unless the deposit covers the bill — one final
+   invoice for the remainder. The payer recomputes the bill from the stored
+   admission and pays under the original authorization; no human approval is
+   needed.
+
+A positive remainder below the minimum payment is raised to the **1-sat
+floor** (the default minimum; see `min_payment` in
+[Configuration](/configuration/#the-operator-control-surface)). Zero owes
+nothing and larger remainders preserve exact msat.
+
+### Settled protocol numbers
+
+| Rule | Value |
+| --- | --- |
+| Admission deposit | Flat, 1 sat by default, deducted from the final bill |
+| Minimum payment (`min_payment`) | 1 sat default; smaller positive finals are raised to it |
+| Blocked threshold | 3 distinct issued, unpaid final invoices |
+| Payer admission wait | 300 seconds |
+| Seller first frame / payer `Accepted` read | 10 s / 60 s |
+| Backend silence before abandonment | 300 seconds |
+| Usage evidence window | at most 2 MiB of response; beyond that the request is abandoned |
+| Request body cap | 1 MiB, POST, `n` must be 1, `/v1/chat/completions` and `/v1/completions` |
+| Default output allowance | 16,384 tokens when a paid request has no `max_tokens` / `max_completion_tokens` |
+| Wire frames | JSON with a 4-byte length prefix, at most 4 MiB, `deny_unknown_fields` |
+| Trust cache | In memory, bounded to 1,024 peers |
+
+### Outcomes, strikes and recovery
+
+- **Usage reported:** billed exactly once. A deposit covering the bill means
+  no final invoice; the excess is kept, not refunded.
+- **Abandoned** (backend failure, buyer cancel, missing usage report, meter
+  overflow, provider crash before settlement): no bill, no invoice, no debt,
+  no strike. A received deposit stays received. A missing usage report is
+  never treated as a zero bill.
+- **Strikes:** only unpaid final invoices count; deposits, retries and
+  abandoned requests do not. Paying a final invoice clears the strike,
+  including when the provider observes the payment late.
+- **Recovery by request ID** returns the existing outcome or `Pending`; it
+  never runs inference twice. One outstanding ticket per buyer/model is
+  supported; restart abandons interrupted work and drops unconsumed tickets
+  rather than replaying inference.
+- **Dead deposit invoices:** when the buyer's ledger closes a deposit as
+  definitively failed, it sends `DepositFailed` and the seller drops that
+  unpaid ticket so the next quote carries a fresh invoice. Unresolved
+  payments are never retried blindly and may still settle.
+- **Reconciliation:** uncertain payments are reconciled by hash, never
+  blindly replayed. An independent receipt sweep wakes admission when a
+  buyer's `Paid` message is delayed, reserving at most eight invoices per
+  sweep with one-second lookup timeouts and per-invoice exponential backoff
+  from 250 ms to 60 s. Expired unpaid invoices remain debts: expiry is never
+  payment or forgiveness. Persisted invoice receipts reconcile after restart.
+  Warm tickets refill concurrently with inference, without waiting for the
+  final wallet payment; the three-unpaid-final limit still bounds credit.
+
+### Fees
+
+Both peers compute the routing-fee allowance as a pure function of the amount:
+the larger of a **3,000 msat floor** and **1%** of the payment. The wallet is
+told the resulting `max_total_msat` cap and must not submit a payment whose
+amount plus fees exceeds it; the ledger records what was actually debited.
+
+## Lifecycle events
+
+The plugin publishes best-effort observations on the local
+`payment.lifecycle.v1` channel: `terms_accepted` per side,
+`input_invoice_issued` / `output_invoice_issued` (provider-asserted, segment 0
+= deposit, 1 = final), and settlement events carrying the wallet's own payment
+record. Events are named by the host's OpenAI exchange ID so they join that
+exchange's `openai.exchange.v1` events. The channel is never a ledger, replay
+service or payment authority, and evidence beyond a bounded window is dropped
+— incomplete evidence, never failed inference.
+
+## What commonly goes wrong
+
+- **A blocked peer** is refused at three distinct issued, unpaid final
+  invoices; paying one clears it, or the seller can `unblock`.
+- **A cold peer is asked to deposit again.** Warm-peer deposit skipping
+  depends on the provider's in-memory trust cache; cache loss (restart, or
+  the 1,024-peer bound filling) means the next request asks for a deposit
+  again.
+- **A brand-new seller wallet has no route yet.** The deposit fails
+  definitively, the seller drops the dead invoice after `DepositFailed`, and
+  the next quote carries a fresh one.
+- **The wallet identity changed.** The pin refuses a different `wallet_id`,
+  provider or non-mainnet network; switch deliberately, not by copying state.
+
+## Authoritative sources
+
+- [Lightning payments specification](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/docs/lightning-payments.md) — protocol rules and current limitations
+- [Wallet engineering notes](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/docs/wallet-contract.md)
+- [Plugin reference](https://github.com/Mesh-LLM/ln-payments-plugin/blob/main/crates/mesh-llm-pay-lightning/README.md)
