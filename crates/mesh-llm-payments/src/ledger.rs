@@ -619,12 +619,15 @@ impl Ledger {
         };
         // Record the actual debit even if a provider violates its fee guarantee.
         // Keeping real spend prevents an erroneous provider from resetting budget.
+        // Bucket by local `now_ms`, never the wallet's `settled_at_ms`: a wallet
+        // reporting 0 or Unix seconds would otherwise place spend in 1970 and
+        // silently disable the daily budget.
         transaction.execute(
             "UPDATE charges SET state=?1,total=?2,settled_day=?3 WHERE hash=?4",
             params![
                 state,
                 sql_amount(total)?,
-                sql_amount(payment.settled_at_ms.unwrap_or(now_ms) / DAY_MS)?,
+                sql_amount(now_ms / DAY_MS)?,
                 hash
             ],
         )?;

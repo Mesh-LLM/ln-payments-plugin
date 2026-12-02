@@ -108,3 +108,48 @@ fn single_policy_controls_eligibility() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn daily_spend_uses_local_clock_not_wallet_settled_at() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let ledger = Ledger::open(directory.path())?;
+    let now_ms = 1_764_000_000_000;
+    ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(2_000),
+        ..Default::default()
+    })?;
+    for (id, seed, bad_settled_at) in [("zero-ts", 1u8, Some(0)), ("secs-ts", 2u8, Some(1_764_000_000))]
+    {
+        ledger.propose(&terms(id, 1_000))?;
+        ledger.approve(id, now_ms)?;
+        let invoice = crate::tests::invoice(seed, 500);
+        let charge = Charge {
+            request_id: id.into(),
+            segment: 0,
+            invoice: invoice.clone(),
+            amount_msat: 500,
+            max_total_msat: 600,
+        };
+        ledger.prepare_charge(&charge)?;
+        ledger.begin_submission(&invoice.payment_hash)?;
+        ledger.reconcile(
+            &Transaction {
+                id: id.into(),
+                payment_hash: Some(invoice.payment_hash),
+                inbound: false,
+                amount_msat: 500,
+                fee_msat: 10,
+                status: PaymentStatus::Succeeded,
+                claiming: false,
+                status_msg: None,
+                created_at_ms: 0,
+                settled_at_ms: bad_settled_at,
+                preimage: None,
+            },
+            now_ms,
+        )?;
+    }
+    assert_eq!(ledger.available_budget(now_ms)?, 2_000 - 1_020);
+    Ok(())
+}
