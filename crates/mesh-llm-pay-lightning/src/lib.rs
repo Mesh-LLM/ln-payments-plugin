@@ -172,9 +172,19 @@ const MAX_REFUSED: usize = 1024;
 /// Most of those one seller may hold, so one seller cannot fill the record
 /// for every other seller.
 const MAX_REFUSED_PER_SELLER: usize = 64;
+/// Maximum `DepositFailed` discards accepted from one peer within `DEPOSIT_FAILED_WINDOW`.
+const MAX_DEPOSIT_FAILED_PER_WINDOW: usize = 10;
+const DEPOSIT_FAILED_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub struct Engine {
     known: std::sync::Mutex<BTreeSet<String>>,
-    quotes: tokio::sync::Mutex<()>,
+    /// Per-peer quote lock so one strike-blocked peer never stalls honest buyers.
+    quote_locks: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    >,
+    /// Per-peer sliding window of recent `DepositFailed` messages to prevent
+    /// quote/discard wallet invoice spam.
+    deposit_failed_times: std::sync::Mutex<Recent<VecDeque<std::time::Instant>>>,
     connected: connections::Connections,
     vouched: std::sync::Mutex<BTreeSet<String>>,
     ready_seen: std::sync::Mutex<BTreeSet<String>>,
@@ -231,7 +241,8 @@ impl Engine {
     ) -> Result<Self> {
         Ok(Self {
             known: Default::default(),
-            quotes: Default::default(),
+            quote_locks: Default::default(),
+            deposit_failed_times: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             connected: Default::default(),
             vouched: Default::default(),
             ready_seen: Default::default(),
@@ -474,6 +485,10 @@ impl Engine {
             Message::Ready { id } => self.receive_ready(peer, id),
             Message::DepositFailed { id } => {
                 self.owner(peer, &id)?;
+                ensure!(
+                    self.allow_deposit_failed(peer),
+                    "deposit failure rate limit exceeded"
+                );
                 self.tickets.discard_unpaid(&id, peer)?;
                 Ok(vec![])
             }
@@ -1032,11 +1047,41 @@ impl Engine {
         );
         Ok(())
     }
+    fn allow_deposit_failed(&self, peer: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut tracker = self.deposit_failed_times.lock().unwrap();
+        let times = tracker.touch(peer, VecDeque::new);
+        while times
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= DEPOSIT_FAILED_WINDOW)
+        {
+            times.pop_front();
+        }
+        if times.len() >= MAX_DEPOSIT_FAILED_PER_WINDOW {
+            return false;
+        }
+        times.push_back(now);
+        true
+    }
+    async fn quote_lock(&self, peer: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.quote_locks.lock().unwrap();
+            locks.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = locks.get(peer).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(peer.to_owned(), Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        lock.lock_owned().await
+    }
     /// Quote `peer` a deposit-bearing ticket per model. `only` names the one
     /// model to refill (the one just consumed); otherwise the models the buyer
     /// named in its Hello, or every priced model when it named none.
     async fn quote(&self, peer: &str, only: Option<&str>) -> Result<Vec<Message>> {
-        let _quote = self.quotes.lock().await;
+        let _quote = self.quote_lock(peer).await;
         let mut replies = vec![];
         let wanted: Option<BTreeSet<String>> = self
             .wanted
@@ -1082,6 +1127,7 @@ impl Engine {
                 ServeAdmitResponse::Admitted {
                     min_payment_msat, ..
                 } => (0, min_payment_msat, None),
+                ServeAdmitResponse::Blocked { .. } => break,
                 _ => continue,
             };
             self.tickets.insert(&id, peer, model)?;

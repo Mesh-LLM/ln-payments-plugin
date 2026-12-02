@@ -3288,3 +3288,70 @@ async fn ticketless_paid_deposit_does_not_drop_other_buyers_ready_in_sweep() {
         [(peer, Message::Ready { id })] if peer == "buyer" && id == &good_id
     ));
 }
+
+#[tokio::test]
+async fn blocked_peer_quote_does_not_stall_honest_buyer_and_deposit_failed_is_rate_limited() {
+    let f = Fixture::new();
+    seed_warm_standing(&f).await;
+    let _withheld = issue_unpaid_finals(&f).await;
+    // Price multiple models so a blocked peer would otherwise sleep once per model.
+    for extra in ["m2", "m3", "m4"] {
+        f.seller
+            .service
+            .ledger
+            .set_pricing(extra, Some(&price()))
+            .unwrap();
+    }
+    f.seller
+        .channel(
+            "honest",
+            Message::Hello {
+                version: 1,
+                models: vec!["model".into()],
+            },
+        )
+        .await
+        .unwrap();
+    // "buyer" is now strike-blocked. Start quoting "buyer" (which sleeps for
+    // STRIKE_SETTLEMENT_WAIT = 300ms in tests) concurrently with an honest peer.
+    let blocked_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let blocked_done_task = blocked_done.clone();
+    let seller = f.seller.clone();
+    let blocked_quote = tokio::spawn(async move {
+        let res = seller.channel("buyer", Message::Quote).await;
+        blocked_done_task.store(true, Ordering::SeqCst);
+        res
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let honest = f.seller.channel("honest", Message::Quote).await.unwrap();
+    assert!(!honest.is_empty());
+    assert!(
+        !blocked_done.load(Ordering::SeqCst),
+        "honest buyer must complete while blocked peer's quote is still waiting"
+    );
+    let blocked_replies = blocked_quote.await.unwrap().unwrap();
+    assert!(blocked_replies.is_empty());
+
+    // Alternating Quote + DepositFailed beyond the window cap is rejected.
+    let mut rejected = false;
+    for _ in 0..15 {
+        let admission = f
+            .seller
+            .channel("spammer", Message::Quote)
+            .await
+            .unwrap()
+            .remove(0);
+        let Message::Admission { terms, .. } = admission else {
+            panic!("expected admission");
+        };
+        if f.seller
+            .channel("spammer", Message::DepositFailed { id: terms.id })
+            .await
+            .is_err()
+        {
+            rejected = true;
+            break;
+        }
+    }
+    assert!(rejected, "DepositFailed flood must be rate-limited");
+}
