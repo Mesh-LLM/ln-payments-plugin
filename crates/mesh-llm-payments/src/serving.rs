@@ -22,6 +22,9 @@ use crate::wallet::{PaymentStatus, Transaction};
 /// a durable registry; money and debt stay in the ledger.
 const STANDING_CACHE: usize = 1024;
 
+/// Bound on cached receiving-wallet records for settled final invoices.
+const FINAL_SETTLEMENT_CACHE: usize = 1024;
+
 /// How long admission waits for a buyer's in-flight final payments to land
 /// before counting them as strikes. Well inside the buyer's admission timeout.
 #[cfg(not(test))]
@@ -187,6 +190,41 @@ impl PaymentService {
         Ok(payment)
     }
 
+    /// The receiving wallet's record of `invoice`, for an observer that wants
+    /// the wallet's numbers without waiting: takes the cached transaction
+    /// observed by `refresh_invoice` when present, otherwise queries the wallet
+    /// within `deadline`. Returns `None` unless a succeeded inbound payment of
+    /// this invoice covers it. Never mutates the ledger and never errors.
+    pub async fn received_settlement(
+        &self,
+        invoice: &Invoice,
+        deadline: Duration,
+    ) -> Option<SettledReceived> {
+        {
+            let mut cache = self
+                .received_settlements
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(index) = cache
+                .iter()
+                .rposition(|(hash, _)| hash == &invoice.payment_hash)
+            {
+                return cache.remove(index).map(|(_, settled)| settled);
+            }
+        }
+        let amount = invoice.amount_msat?;
+        let payment = tokio::time::timeout(deadline, async {
+            self.wallet().await?.lookup(&invoice.payment_hash).await
+        })
+        .await
+        .ok()?
+        .ok()??;
+        crate::service::validate_payment_update(&payment, &invoice.payment_hash, true).ok()?;
+        (payment.status == PaymentStatus::Succeeded
+            && crate::service::incoming_covers(&payment, amount))
+        .then(|| settled(&payment))
+    }
+
     /// A confirmed cold deposit establishes standing immediately. Subsequent
     /// work overlaps final settlement, bounded separately by unpaid finals.
     async fn record_received(&self, hash: &str) -> Result<()> {
@@ -325,6 +363,21 @@ impl PaymentService {
                 ),
                 "incoming underpayment"
             );
+            if receipt.kind == MeteredInvoiceKind::Final {
+                let mut cache = self
+                    .received_settlements
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(index) = cache
+                    .iter()
+                    .rposition(|(hash, _)| hash == &receipt.invoice.payment_hash)
+                {
+                    cache.remove(index);
+                } else if cache.len() >= FINAL_SETTLEMENT_CACHE {
+                    cache.pop_front();
+                }
+                cache.push_back((receipt.invoice.payment_hash.clone(), settled(&payment)));
+            }
             self.record_received(&receipt.invoice.payment_hash).await?;
         }
         Ok(())

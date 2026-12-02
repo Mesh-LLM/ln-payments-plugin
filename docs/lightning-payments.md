@@ -951,11 +951,13 @@ SHA-256 equals `payment_hash`; any other value is dropped. On a payer event it
 proves the payment completed: the payer holds it only once the payee released
 it. On a provider event it is the receiving wallet's own value, which the
 payee had before anyone paid, so it proves nothing beyond the wallet's report.
-Only the provider's deposit settlement (`input_settlement_observed`) carries it:
-the final settlement is observed from the stored bill, without the wallet's
-transaction, so that event carries no `preimage` (nor `credited_msat` or
-`fee_msat`). It is omitted when the wallet or the `payments.v1` provider did not report one,
-and is covered by `event_ref`.
+The provider's final settlement (`output_settlement_observed`) carries the
+same members as its deposit settlement: it reuses the wallet transaction
+observed when the final invoice was refreshed, or falls back to a one-second
+bounded wallet lookup if that record is no longer in memory. When the wallet
+does not answer in time or reports no succeeded payment of that invoice, the
+event carries none of them. Each is omitted when the wallet or the
+`payments.v1` provider did not report it, and is covered by `event_ref`.
 The payer's `terms_accepted` event also states the accepted terms' price:
 `model`, `input_msat_per_million`, `output_msat_per_million` and, only when the
 seller gives one, `cache_discount_percent`. These are the public terms that
@@ -964,7 +966,6 @@ seller gives one, `cache_discount_percent`. These are the public terms that
 this is where a plugin on the node reads what the selected seller charges. A
 `buy_prices` entry for the model, when configured, bounds these rates before
 the terms are accepted; otherwise only the spending policy's budget does.
-
 Terms acceptance is `payer_asserted` (amount retains the legacy local
 `max_total_msat` metadata; it is not an enforced request spending cap);
 invoice issuance is `provider_asserted` as observed by the payer, not

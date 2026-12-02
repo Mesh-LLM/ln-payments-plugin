@@ -47,6 +47,12 @@ pub struct PaymentService {
     /// Buyers that settled a metered request in this process: admitted without
     /// a deposit while they carry no expired unpaid invoice.
     pub(crate) metered_standing: Mutex<std::collections::HashSet<String>>,
+    /// Receiving wallet numbers captured when `refresh_invoice` observes a
+    /// settled final invoice, kept in FIFO order so lifecycle emission avoids a
+    /// second wallet lookup without clearing live entries on eviction.
+    pub(crate) received_settlements: std::sync::Mutex<
+        std::collections::VecDeque<(String, mesh_llm_payments_types::contract::SettledReceived)>,
+    >,
     /// Opened by [`Self::open`] with no way to reach a wallet. Its exclusive
     /// `service.lock` proves no node is running on this ledger.
     ledger_only: bool,
@@ -88,6 +94,7 @@ impl PaymentService {
             payment_lock: Mutex::new(()),
             invoice_lock: Mutex::new(()),
             metered_standing: Mutex::default(),
+            received_settlements: std::sync::Mutex::default(),
             ledger_only: false,
             _process_lock: process_lock,
         })
