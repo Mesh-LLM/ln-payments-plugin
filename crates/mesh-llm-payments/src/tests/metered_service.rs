@@ -839,13 +839,16 @@ async fn unpaid_metered_invoices_excludes_forgiven_and_retires_expired_deposits(
     let dep = deposit_invoice(&service.serve_admit(admit("forgiven-req", "peer-a")).await?);
     received(&wallet, &dep);
     service.serve_deposit_confirmed("forgiven-req").await?;
-    let bill = service.serve_settle(settle("forgiven-req", 200, 100)).await?;
+    let bill = service
+        .serve_settle(settle("forgiven-req", 200, 100))
+        .await?;
     assert!(bill.invoice.is_some());
     assert_eq!(service.ledger.unpaid_metered_invoices()?.len(), 1);
     service.ledger.unblock_peer("peer-a")?;
     assert!(service.ledger.unpaid_metered_invoices()?.is_empty());
 
-    // 2. Expired unpaid deposit is retired once post-expiry lookup sees no payment.
+    // 2. Expired unpaid deposit stays active during the clock-skew grace window
+    //    and is retired once post-grace lookup sees no payment.
     let mut expired_receipt = crate::ledger::metered_invoices::MeteredInvoice {
         request_id: "expired-dep".into(),
         peer: "peer-b".into(),
@@ -853,16 +856,26 @@ async fn unpaid_metered_invoices_excludes_forgiven_and_retires_expired_deposits(
         invoice: crate::tests::invoice(77, 1000),
         paid: false,
     };
-    service
-        .serve_admit(admit("expired-dep", "peer-b"))
-        .await?;
+    service.serve_admit(admit("expired-dep", "peer-b")).await?;
     let stored = service
         .ledger
-        .metered_invoice("expired-dep", crate::ledger::metered_invoices::MeteredInvoiceKind::Deposit)?
+        .metered_invoice(
+            "expired-dep",
+            crate::ledger::metered_invoices::MeteredInvoiceKind::Deposit,
+        )?
         .unwrap();
     expired_receipt.invoice = stored.invoice.clone();
     expired_receipt.invoice.expires_at_ms = crate::now_ms().saturating_sub(1);
     assert_eq!(service.ledger.unpaid_metered_invoices()?.len(), 1);
+    assert!(service.refresh_invoice(&expired_receipt).await?.is_none());
+    assert_eq!(
+        service.ledger.unpaid_metered_invoices()?.len(),
+        1,
+        "deposit inside the post-expiry grace window must not be retired yet"
+    );
+    expired_receipt.invoice.expires_at_ms = crate::now_ms()
+        .saturating_sub(crate::serving::EXPIRED_DEPOSIT_RETIRE_GRACE_MS)
+        .saturating_sub(1);
     assert!(service.refresh_invoice(&expired_receipt).await?.is_none());
     assert!(service.ledger.unpaid_metered_invoices()?.is_empty());
     Ok(())

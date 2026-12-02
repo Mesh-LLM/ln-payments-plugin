@@ -33,6 +33,15 @@ const STRIKE_SETTLEMENT_WAIT: std::time::Duration = std::time::Duration::from_se
 const STRIKE_SETTLEMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 const STRIKE_SETTLEMENT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Grace period past an unpaid deposit invoice's local expiry before retiring
+/// it from periodic sweeps, guarding against clock skew between local and
+/// remote wallets.
+pub(crate) const EXPIRED_DEPOSIT_RETIRE_GRACE_MS: u64 = 5 * 60 * 1_000;
+
+fn deposit_past_retire_grace(expires_at_ms: u64, now_ms: u64) -> bool {
+    expires_at_ms.saturating_add(EXPIRED_DEPOSIT_RETIRE_GRACE_MS) <= now_ms
+}
+
 impl PaymentService {
     /// Unpaid final invoices for `buyer`, after giving ones still in flight a
     /// short chance to settle. A buyer sending requests back to back pays each
@@ -321,8 +330,9 @@ impl PaymentService {
         Ok(Some(invoice))
     }
 
-    /// Refresh incoming facts for one request from the wallet. Observes only;
-    /// never treats expiry as settlement or failure.
+    /// Refresh incoming facts for one request from the wallet. Observes unpaid
+    /// finals without retiring debt on expiry; retires expired unpaid deposits
+    /// only after the post-expiry grace period confirms no payment arrived.
     pub async fn metered_refresh(&self, request_id: &str) -> Result<()> {
         for receipt in self.ledger.metered_invoices(Some(request_id))? {
             if !receipt.paid {
@@ -359,7 +369,7 @@ impl PaymentService {
             .await?;
         let Some(payment) = payment else {
             if receipt.kind == MeteredInvoiceKind::Deposit
-                && receipt.invoice.expires_at_ms <= crate::now_ms()
+                && deposit_past_retire_grace(receipt.invoice.expires_at_ms, crate::now_ms())
             {
                 self.ledger
                     .retire_expired_metered_deposit(&receipt.invoice.payment_hash)?;
@@ -396,7 +406,7 @@ impl PaymentService {
         }
         if payment.status == PaymentStatus::Failed
             && receipt.kind == MeteredInvoiceKind::Deposit
-            && receipt.invoice.expires_at_ms <= crate::now_ms()
+            && deposit_past_retire_grace(receipt.invoice.expires_at_ms, crate::now_ms())
         {
             self.ledger
                 .retire_expired_metered_deposit(&receipt.invoice.payment_hash)?;

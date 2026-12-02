@@ -124,9 +124,11 @@ bounds credit. An independent receipt sweep wakes admission even when a buyer's
 Background receipt observation reserves at most eight invoices per sweep, with
 one-second lookup timeouts and per-invoice exponential backoff from 250 ms to
 60 seconds. Attempts are reserved before I/O so cancellation cannot hot-loop the
-same first invoice. Expired unpaid invoices remain debts and continue low-rate
-observation; expiry is never payment or forgiveness. This bounds each sweep's
-wallet I/O, not the ledger scan or total scheduler memory.
+same first invoice. Expired unpaid final invoices remain debts and continue low-rate observation;
+expiry is never payment or forgiveness. Expired unpaid deposit invoices are
+retired from background sweeps once a post-expiry wallet lookup past the grace
+window confirms no payment arrived. This bounds each sweep's wallet I/O, not
+the ledger scan or total scheduler memory.
 
 Uncertain payments are reconciled by hash, never blindly replayed by the adapter.
 A request known not to have been dispatched is classified as not submitted;

@@ -3200,13 +3200,17 @@ async fn receipt_sweep_readies_paid_deposit_and_notifies_buyer_when_paid_dropped
         Some(402)
     );
 
-    // Background receipt sweep observes the deposit, readies the ticket, and
-    // returns `Message::Ready` to notify the buyer.
+    // Background receipt sweep observes the deposit, claims dispatch, readies
+    // the ticket, and returns `Message::Ready` to notify the buyer.
     let replies = f.seller.refresh_receipts().await.unwrap();
     assert!(matches!(
         &replies[..],
         [(peer, Message::Ready { id: ready_id })] if peer == "buyer" && ready_id == &id
     ));
+    assert!(
+        f.seller.service.ledger.metered_past_admission(&id).unwrap(),
+        "sweep must claim dispatch so a late Paid does not re-run serve_deposit_confirmed"
+    );
     for (_, reply) in replies {
         f.buyer.channel("seller", reply).await.unwrap();
     }
@@ -3222,4 +3226,65 @@ async fn receipt_sweep_readies_paid_deposit_and_notifies_buyer_when_paid_dropped
         f.seller.gate(&gate("req-1", "buyer")).unwrap().decision,
         Decision::Allow
     );
+}
+
+#[tokio::test]
+async fn ticketless_paid_deposit_does_not_drop_other_buyers_ready_in_sweep() {
+    let f = Fixture::new();
+    // Buyer A quotes, reports DepositFailed (removing its ticket row), yet its
+    // deposit invoice later settles in the wallet.
+    let abandoned_admission = f
+        .seller
+        .channel("buyer-a", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: abandoned_terms,
+        invoice: Some(abandoned_inv),
+    } = abandoned_admission
+    else {
+        panic!("expected cold admission");
+    };
+    f.seller
+        .channel(
+            "buyer-a",
+            Message::DepositFailed {
+                id: abandoned_terms.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    f.buyer
+        .service
+        .wallet()
+        .await
+        .unwrap()
+        .pay(&abandoned_inv, 1_000, 1_100)
+        .await
+        .unwrap();
+
+    // Buyer B quotes and pays its deposit normally (with Paid dropped).
+    let good_admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: good_terms, ..
+    } = &good_admission
+    else {
+        panic!("expected cold admission");
+    };
+    let good_id = good_terms.id.clone();
+    let _dropped_paid = f.buyer.channel("seller", good_admission).await.unwrap();
+
+    // One sweep sees both paid deposits: the ticketless one must NOT abort the
+    // loop or drop buyer B's Ready reply.
+    let replies = f.seller.refresh_receipts().await.unwrap();
+    assert!(matches!(
+        &replies[..],
+        [(peer, Message::Ready { id })] if peer == "buyer" && id == &good_id
+    ));
 }

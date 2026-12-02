@@ -306,19 +306,42 @@ impl Engine {
                 Ok((receipt, Ok(Some(settled)))) => {
                     match receipt.kind {
                         mesh_llm_payments::ledger::metered_invoices::MeteredInvoiceKind::Deposit => {
-                            self.lifecycle.provider_deposit(
-                                &receipt.request_id,
-                                &receipt.invoice,
-                                settled,
-                            );
-                            if !self.tickets.consumed(&receipt.request_id, &receipt.peer)? {
-                                self.tickets.ready(&receipt.request_id, &receipt.peer)?;
-                                replies.push((
-                                    receipt.peer.clone(),
-                                    Message::Ready {
-                                        id: receipt.request_id.clone(),
-                                    },
-                                ));
+                            match self.tickets.consumed(&receipt.request_id, &receipt.peer) {
+                                Ok(false) => {
+                                    match self
+                                        .service
+                                        .ledger
+                                        .metered_claim_dispatch(&receipt.request_id, &receipt.peer)
+                                    {
+                                        Ok(true) => {
+                                            if self
+                                                .tickets
+                                                .ready(&receipt.request_id, &receipt.peer)
+                                                .is_ok()
+                                            {
+                                                self.lifecycle.provider_deposit(
+                                                    &receipt.request_id,
+                                                    &receipt.invoice,
+                                                    settled,
+                                                );
+                                                replies.push((
+                                                    receipt.peer.clone(),
+                                                    Message::Ready {
+                                                        id: receipt.request_id.clone(),
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            first_error.get_or_insert(error);
+                                        }
+                                    }
+                                }
+                                Ok(true) => {}
+                                Err(error) => {
+                                    first_error.get_or_insert(error);
+                                }
                             }
                         }
                         mesh_llm_payments::ledger::metered_invoices::MeteredInvoiceKind::Final => {
@@ -330,6 +353,9 @@ impl Engine {
                 }
                 Ok((_, Ok(None))) => {}
                 Ok((_, Err(error))) => {
+                    if error.is::<tokio::time::error::Elapsed>() {
+                        self.changed.notify_waiters();
+                    }
                     first_error.get_or_insert(error);
                 }
                 Err(error) => {
