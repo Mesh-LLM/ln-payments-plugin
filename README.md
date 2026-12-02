@@ -56,7 +56,7 @@ The default policy is `free_only`: a fresh install does not authorize spending.
 The daily budget is not a per-request limit.
 
 In `automatic` mode the payer also has a rate ceiling: it pays a seller only
-when its rates are at most 500,000 msat per million input tokens and 1,500,000
+when its rates are at most 100,000,000 msat per million input tokens and 250,000,000
 per million output, unless the payer sets its own ceiling in the policy
 (`max_input_msat_per_million`, `max_output_msat_per_million`, changed with the
 `policy` command). The host's config screen shows the defaults as read-only

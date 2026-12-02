@@ -158,7 +158,7 @@ struct Fixture {
 }
 /// Rates at the shipped default ceiling, or a modest price when none ships.
 fn within_default_ceiling() -> Pricing {
-    let (input, output) = DEFAULT_RATE_CEILING.unwrap_or((500_000, 1_500_000));
+    let (input, output) = DEFAULT_RATE_CEILING.unwrap_or((100_000_000, 250_000_000));
     Pricing {
         input_msat_per_million: input,
         output_msat_per_million: output,
@@ -2131,8 +2131,8 @@ fn set_ceiling(f: &Fixture, input: Option<u64>, output: Option<u64>) {
 
 fn lab_price() -> Pricing {
     Pricing {
-        input_msat_per_million: 50_000_000,
-        output_msat_per_million: 50_000_000,
+        input_msat_per_million: 500_000_000,
+        output_msat_per_million: 500_000_000,
         cache_discount_percent: 0,
     }
 }
@@ -2168,7 +2168,7 @@ async fn rates_over_the_ceiling_are_refused_at_once_before_any_deposit() {
         assert!(f.buyer.channel("seller", admission).await.is_ok());
         return;
     };
-    assert!(input < 50_000_000 && output < 50_000_000);
+    assert!(input < 500_000_000 && output < 500_000_000);
     assert!(f.buyer.channel("seller", admission).await.is_err());
     assert_eq!(f.network.sends.load(Ordering::SeqCst), 0);
     // The waiting request is answered at once, not at its deadline.
@@ -2184,7 +2184,7 @@ async fn rates_over_the_ceiling_are_refused_at_once_before_any_deposit() {
     assert_eq!(
         decision.reason.as_deref().unwrap(),
         format!(
-            "Not paid: seller seller's price for model (50,000,000 msat per million input tokens, 50,000,000 per million output) is above the default ceiling ({} and {} msat per million), which you have not set; raise it, or set a price for this model, to pay it.",
+            "Not paid: seller seller's price for model (500,000,000 msat per million input tokens, 500,000,000 per million output) is above the default ceiling ({} and {} msat per million), which you have not set; raise it, or set a price for this model, to pay it.",
             grouped(input),
             grouped(output)
         )
@@ -2237,7 +2237,7 @@ async fn raising_the_ceiling_forgets_the_refusal_and_quotes_again() {
     set_ceiling(&f, Some(1_000), Some(1_000));
     assert!(f.buyer.channel("seller", admission).await.is_err());
     assert!(f.buyer.rate_refusal("seller", "model").unwrap().is_some());
-    set_ceiling(&f, Some(50_000_000), Some(50_000_000));
+    set_ceiling(&f, Some(500_000_000), Some(500_000_000));
     assert!(f.buyer.rate_refusal("seller", "model").unwrap().is_none());
     // The connected seller is quoted again, and its admission now pays.
     assert!(matches!(
@@ -2276,7 +2276,7 @@ async fn a_per_model_price_replaces_the_policy_ceiling() {
     assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
     // A per-model entry below the policy ceiling still refuses.
     let mut f = Fixture::new();
-    set_ceiling(&f, Some(50_000_000), Some(50_000_000));
+    set_ceiling(&f, Some(500_000_000), Some(500_000_000));
     f.buyer.buying.insert(
         "model".into(),
         Pricing {

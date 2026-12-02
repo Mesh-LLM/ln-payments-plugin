@@ -653,8 +653,8 @@ recorded spending today reaches the daily budget; existing admissions still
 settle. There are no per-request spending caps or extra setup calls. Seller
 pricing is independent.
 
-Automatic policy also has a per-token rate ceiling, by default 500,000 msat per
-million input tokens and 1,500,000 per million output (the same numbers as the
+Automatic policy also has a per-token rate ceiling, by default 100,000,000 msat per
+million input tokens and 250,000,000 per million output (the same numbers as the
 capsules admission pack's default). The policy's optional
 `max_input_msat_per_million` and `max_output_msat_per_million` replace either
 side (set them with the `policy` command; the plugin settings of the same names

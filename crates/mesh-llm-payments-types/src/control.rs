@@ -21,7 +21,7 @@ pub enum ApprovalMode {
 /// (Mesh-LLM/capsules-plugin `crates/evidence-plugin/src/admission/price.rs`),
 /// one ceiling by ruling; change both together (capsules-plugin#396 tracks
 /// sharing it).
-pub const DEFAULT_RATE_CEILING: Option<(u64, u64)> = Some((500_000, 1_500_000));
+pub const DEFAULT_RATE_CEILING: Option<(u64, u64)> = Some((100_000_000, 250_000_000));
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Policy {
