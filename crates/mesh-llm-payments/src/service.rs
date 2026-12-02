@@ -204,6 +204,15 @@ impl PaymentService {
                 self.ledger.fail_unsubmitted(&charge.invoice.payment_hash)?;
                 anyhow::bail!("Lightning payment failed; invoice expired unpaid");
             }
+            // Metered buyer charges are observe-only once submission has
+            // started: replayed admissions or settlements must never resubmit
+            // a payment whose first attempt is still uncertain, since not all
+            // wallet backends guarantee deduplication on repeat `pay`.
+            if self.is_metered_buyer_request(&charge.request_id)? {
+                anyhow::bail!(
+                    "metered payment submission uncertain; awaiting authoritative wallet status"
+                );
+            }
             // Providers treat a repeat `pay` for the same invoice as a lookup
             // of the existing payment (Lexe SDK >= 0.1.24), so resubmitting
             // through the normal preflight/fee-checked path cannot double-pay.

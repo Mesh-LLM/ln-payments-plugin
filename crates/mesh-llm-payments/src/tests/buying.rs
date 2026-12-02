@@ -939,3 +939,71 @@ async fn conflicting_concurrent_outcomes_have_one_durable_winner() -> Result<()>
     assert_eq!(accepted, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn replayed_admission_or_settlement_never_resubmits_uncertain_metered_charge() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    service
+        .accept_admission(AcceptAdmissionRequest {
+            billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+            terms: local("uncertain-dep", 50_000),
+            admission: admission("uncertain-dep", 1000),
+        })
+        .await?;
+    wallet.lose_response.store(true, Ordering::SeqCst);
+    let dep_invoice = invoice(93, 1000);
+    assert!(
+        service
+            .pay_deposit(PayDepositRequest {
+                request_id: "uncertain-dep".into(),
+                invoice: dep_invoice.clone(),
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
+
+    // Wallet lookup transiently misses the submitted deposit: a replayed
+    // `pay_deposit` must stay observe-only instead of calling `pay` again.
+    wallet.hide_payments.store(true, Ordering::SeqCst);
+    assert!(
+        service
+            .pay_deposit(PayDepositRequest {
+                request_id: "uncertain-dep".into(),
+                invoice: dep_invoice.clone(),
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
+
+    // Once the wallet reports the deposit, replay observes and succeeds cleanly.
+    wallet.hide_payments.store(false, Ordering::SeqCst);
+    service
+        .pay_deposit(PayDepositRequest {
+            request_id: "uncertain-dep".into(),
+            invoice: dep_invoice,
+        })
+        .await?;
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
+
+    // Same guarantee for the final invoice on replayed `settle_final`.
+    wallet.lose_response.store(true, Ordering::SeqCst);
+    let final_req = settlement(
+        "uncertain-dep",
+        Some((100, 100)),
+        Some(2000),
+        1000,
+        Some(invoice(94, 1000)),
+    );
+    assert!(service.settle_final(final_req.clone()).await.is_err());
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
+    wallet.hide_payments.store(true, Ordering::SeqCst);
+    assert!(service.settle_final(final_req.clone()).await.is_err());
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
+    wallet.hide_payments.store(false, Ordering::SeqCst);
+    service.settle_final(final_req).await?;
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
