@@ -567,16 +567,37 @@ fn control_operations(slot: EngineSlot) -> mesh_llm_plugin::OperationRouter {
             CONTROL_DESCRIPTION,
             serde_json::Map::new(),
         ),
-        move |request, _context| {
+        move |request, context| {
             let slot = slot.clone();
+            let mut context = context.owned();
             Box::pin(async move {
                 let engine = engine_of(&slot)?;
                 let command: mesh_llm_payments::control::ControlCommand = request.arguments()?;
+                let pricing_change = match &command {
+                    mesh_llm_payments::control::ControlCommand::SetPricing { model, value } => {
+                        Some((model.clone(), value.is_some()))
+                    }
+                    _ => None,
+                };
                 // Durable settlement continues even if the caller goes away.
                 let result = tokio::spawn(async move { engine.service.control(command).await })
                     .await
                     .map_err(|error| anyhow::anyhow!(error))
                     .and_then(|result| result);
+                if result.is_ok()
+                    && let Some((model, priced)) = pricing_change
+                {
+                    let channels: &[(&str, &[u8])] = if priced { &[(CHANNEL, &[])] } else { &[] };
+                    if let Err(error) = context.require_channels_for_model(&model, channels).await {
+                        return Ok(rmcp::model::CallToolResult::structured_error(
+                            serde_json::json!({
+                                "message": format!(
+                                    "pricing updated, but host channel requirement sync failed: {error:#}"
+                                )
+                            }),
+                        ));
+                    }
+                }
                 Ok(match result {
                     Ok(value) => rmcp::model::CallToolResult::structured(value),
                     Err(error) => rmcp::model::CallToolResult::structured_error(
