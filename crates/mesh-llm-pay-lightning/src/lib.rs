@@ -20,7 +20,7 @@ pub fn manifest_json(name: &str) -> anyhow::Result<String> {
     )))
 }
 mod config;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 pub use config::Config;
 use mesh_llm_payments::service::PaymentService;
 use mesh_llm_payments_types::{
@@ -35,11 +35,61 @@ pub use runtime::{BoundSettings, run, run_bound};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
 
+/// A bounded map that drops its least recently touched key when full, never the
+/// whole map: clearing would widen every other peer's scope at once, and dropping
+/// the smallest key would let a peer pick an id that is never evicted (or always is).
+struct Recent<V> {
+    map: BTreeMap<String, V>,
+    /// Keys from least to most recently touched.
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl<V> Recent<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: BTreeMap::new(),
+            order: VecDeque::new(),
+            cap,
+        }
+    }
+    /// The value for `key`, inserted (evicting the least recently touched key when
+    /// full) when absent, and marked as most recently touched.
+    fn touch(&mut self, key: &str, new: impl FnOnce() -> V) -> &mut V {
+        if let Some(at) = self.order.iter().position(|k| k == key) {
+            self.order.remove(at);
+        } else {
+            if self.map.len() >= self.cap
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.map.remove(&oldest);
+            }
+            self.map.insert(key.into(), new());
+        }
+        self.order.push_back(key.into());
+        self.map.get_mut(key).expect("just touched")
+    }
+    fn get(&self, key: &str) -> Option<&V> {
+        self.map.get(key)
+    }
+    fn remove(&mut self, key: &str) {
+        if self.map.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+}
+
 pub const CHANNEL: &str = "pay.ln.v1";
+/// Bound on peers whose wanted-model sets are remembered in memory.
+const WANTED_PEERS: usize = 1024;
+/// Bound on the models remembered per peer, and on the models one `Hello` may name.
+const WANTED_MODELS: usize = 64;
+/// Longest model name a peer's `Hello` may carry; longer names are dropped.
+const MODEL_NAME_BYTES: usize = 256;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Message {
@@ -101,6 +151,11 @@ pub struct Engine {
     ready_seen: std::sync::Mutex<BTreeSet<String>>,
     /// Sellers whose last deposit failed; the next selected request quotes again.
     requote: std::sync::Mutex<BTreeSet<String>>,
+    /// Seller: the models each buyer named in its Hello. A buyer that named
+    /// none gets a ticket for every priced model, as older buyers expect.
+    wanted: std::sync::Mutex<Recent<Recent<()>>>,
+    /// Buyer: the models this node asked each seller to quote.
+    asked: std::sync::Mutex<Recent<Recent<()>>>,
     buyer_ready: std::sync::Mutex<BTreeSet<(String, String)>>,
     /// The ready admission each `buyer_ready` entry stands for.
     ready_ids: std::sync::Mutex<BTreeMap<(String, String), String>>,
@@ -129,6 +184,8 @@ impl Engine {
             vouched: Default::default(),
             ready_seen: Default::default(),
             requote: Default::default(),
+            wanted: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            asked: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             buyer_ready: Default::default(),
             ready_ids: Default::default(),
             lifecycle: Default::default(),
@@ -196,11 +253,8 @@ impl Engine {
     pub async fn channel(&self, peer: &str, message: Message) -> Result<Vec<Message>> {
         self.known.lock().unwrap().insert(peer.into());
         match message {
-            Message::Hello { version, .. } => {
-                ensure!(version == 1, "unsupported channel version");
-                Ok(vec![])
-            }
-            Message::Quote => self.quote(peer).await,
+            Message::Hello { version, models } => self.receive_hello(peer, version, models),
+            Message::Quote => self.quote(peer, None).await,
             Message::Admission { terms, invoice } => {
                 self.accept_admission(peer, terms, invoice).await
             }
@@ -241,9 +295,10 @@ impl Engine {
                     self.tickets.ready(&id, peer)?;
                     self.changed.notify_waiters();
                 }
+                let model = self.tickets.model(&id)?;
                 let mut replies = vec![Message::Ready { id }];
                 if matches!(settlement, ServeRecoverResponse::Billed { .. }) {
-                    replies.extend(self.quote(peer).await?);
+                    replies.extend(self.quote(peer, model.as_deref()).await?);
                 }
                 Ok(replies)
             }
@@ -274,7 +329,7 @@ impl Engine {
                     .await?;
                 self.service.finish_metered(&id).await?;
                 self.lifecycle.abandoned(&id);
-                Ok(vec![Message::Quote])
+                Ok(self.scoped_quote(peer))
             }
             Message::Ready { id } => self.receive_ready(peer, id),
             Message::DepositFailed { id } => {
@@ -283,6 +338,37 @@ impl Engine {
                 Ok(vec![])
             }
         }
+    }
+    /// Seller: remember the models `peer` named, for `quote`.
+    fn receive_hello(&self, peer: &str, version: u32, models: Vec<String>) -> Result<Vec<Message>> {
+        ensure!(version == 1, "unsupported channel version");
+        // Hellos from one buyer can be delivered out of order, so they
+        // only add: a late, smaller Hello must not shrink the scope.
+        // Unpriced names stay, so pricing a model later applies.
+        // A scope lasts until this seller restarts.
+        // `models` comes from the peer: bound how many names one Hello can make
+        // this node process and how long each may be.
+        // An empty Hello (an older buyer) leaves no scope, so every priced model is
+        // quoted; a non-empty one always leaves a scope, even when every name was
+        // dropped, so it can only narrow the quote and never widen it.
+        if models.is_empty() {
+            return Ok(vec![]);
+        }
+        // Take the first names before checking their length, so the work done per
+        // Hello is bounded whatever the peer sends, and do it before taking the lock.
+        let models: Vec<String> = models
+            .into_iter()
+            .take(WANTED_MODELS)
+            .filter(|model| model.len() <= MODEL_NAME_BYTES)
+            .collect();
+        let mut wanted = self.wanted.lock().unwrap();
+        let scope = wanted.touch(peer, || Recent::new(WANTED_MODELS));
+        for model in models {
+            // A full scope makes room for the newest name, so a newly
+            // requested model is never the one dropped.
+            scope.touch(&model, || ());
+        }
+        Ok(vec![])
     }
     /// Buyer: check the seller's bill, pay any final and close the request.
     async fn receive_settlement(
@@ -331,6 +417,14 @@ impl Engine {
             self.buy_peers.contains(peer) || self.connected.is_connected(peer),
             "seller not authorized"
         );
+        // The seller may quote a model this node never asked it for (a Quote
+        // that overtook its Hello, or an older seller). Pay only for the
+        // models asked; with none asked, an unsolicited admission is not paid.
+        if let Message::Hello { models, .. } = self.hello(peer)
+            && !models.contains(&terms.model)
+        {
+            return Ok(vec![]);
+        }
         let cap = self.buyer_cap(peer, &terms.model, &terms.pricing).await?;
         let stored = self.service.ledger.request_terms(&terms.id)?;
         let proposed = RequestTerms {
@@ -414,6 +508,42 @@ impl Engine {
         }
         Ok(vec![])
     }
+    /// Record that `model` is wanted from `peer`; true when it was not before.
+    fn ask(&self, peer: &str, model: &str) -> bool {
+        let mut asked = self.asked.lock().unwrap();
+        let models = asked.touch(peer, || Recent::new(WANTED_MODELS));
+        let new = models.get(model).is_none();
+        models.touch(model, || ());
+        new
+    }
+    /// Forget that `model` was asked of `peer`.
+    fn unask(&self, peer: &str, model: &str) {
+        if let Some(models) = self.asked.lock().unwrap().map.get_mut(peer) {
+            models.remove(model);
+        }
+    }
+    /// A scoped Quote request: the Hello that names the wanted models, then the
+    /// Quote. Nothing when no model is named: an empty Hello would read as every
+    /// priced model, and if delivered late it could not undo a named one. Every Quote carries its Hello so a
+    /// seller that lost this peer's scope (restart, eviction) cannot widen it.
+    fn scoped_quote(&self, peer: &str) -> Vec<Message> {
+        match self.hello(peer) {
+            Message::Hello { models, .. } if models.is_empty() => vec![],
+            hello => vec![hello, Message::Quote],
+        }
+    }
+    /// The Hello for `peer`: only the models this node asked it for. The configured
+    /// `buy_prices` are ceilings, not a list of models to pre-warm.
+    fn hello(&self, peer: &str) -> Message {
+        let models = self
+            .asked
+            .lock()
+            .unwrap()
+            .get(peer)
+            .map(|models| models.map.keys().cloned().collect())
+            .unwrap_or_default();
+        Message::Hello { version: 1, models }
+    }
     /// Whether this node may buy from `peer` right now: the ledger's spending
     /// policy is automatic with budget left today (as built-in payments
     /// decided it), narrowed to `buy_peers` when the operator listed any.
@@ -449,7 +579,7 @@ impl Engine {
             })
             .await;
         let PaymentIntent::AllowPaid { max_total_msat, .. } = budget.intent else {
-            anyhow::bail!("paid inference is disabled by free-only policy");
+            bail!("paid inference is disabled by free-only policy");
         };
         ensure!(
             budget.intent.permits(pricing),
@@ -462,6 +592,14 @@ impl Engine {
         })
     }
     pub async fn peer_up(&self, peer: &str) -> Result<Vec<Message>> {
+        self.peer_up_for(peer, None).await
+    }
+    /// `peer_up` for a request that selected `model` on `peer`: the Hello names
+    /// the model so the seller quotes (and this node pays) only for it. Without
+    /// a model, a seller is asked to quote only models already asked for.
+    pub async fn peer_up_for(&self, peer: &str, model: Option<&str>) -> Result<Vec<Message>> {
+        // A name no seller would accept in a Hello is never asked for.
+        let model = model.filter(|model| model.len() <= MODEL_NAME_BYTES);
         if !self.buyer_enabled(peer).await {
             return Ok(vec![]);
         }
@@ -470,35 +608,52 @@ impl Engine {
         // not start a duplicate payment or send another hello/recover sequence.
         let _handshake = self.connected.handshake.lock().await;
         let Some(epoch) = self.connected.begin(peer) else {
-            // Connected already: quote again only after a failed deposit.
-            if self.requote.lock().unwrap().remove(peer) {
-                return Ok(vec![Message::Quote]);
+            // Connected already: quote again after a failed deposit, or when
+            // this is the first request for a model the seller was not asked for.
+            let new_model = model.is_some_and(|model| self.ask(peer, model));
+            let requote = self.requote.lock().unwrap().remove(peer);
+            if new_model || requote {
+                return Ok(self.scoped_quote(peer));
             }
             return Ok(vec![]);
         };
+        let added = model.filter(|model| self.ask(peer, model));
         self.requote.lock().unwrap().remove(peer);
         let mut messages = Vec::new();
         // Observe uncertain payments before asking the authenticated seller for stored outcomes.
         for terms in self.service.reconcile_buyer().await?.approved {
+            // Recovery does not ask for the request's model: a request the
+            // seller never admits stays approved, and asking for its model on
+            // every restart would pay a fresh deposit for it each time.
             if terms.peer == peer {
                 messages.push(Message::Recover { id: terms.id });
             }
         }
-        messages.insert(
-            0,
-            Message::Hello {
-                version: 1,
-                models: self.buying.keys().cloned().collect(),
-            },
-        );
-        messages.push(Message::Quote);
-        ensure!(
-            self.connected.complete(peer, epoch),
-            "peer disconnected during recovery"
-        );
+        // A Hello naming no model would ask for every priced model, so
+        // `scoped_quote` stays silent until a request names one.
+        let mut scoped = self.scoped_quote(peer).into_iter();
+        if let Some(hello) = scoped.next() {
+            messages.insert(0, hello);
+            messages.extend(scoped);
+        }
+        if !self.connected.complete(peer, epoch) {
+            // `peer_down` cleared the scope while this handshake ran: do not leave
+            // this handshake's model in it for the next connection.
+            if let Some(model) = added {
+                self.unask(peer, model);
+            }
+            bail!("peer disconnected during recovery");
+        }
         Ok(messages)
     }
     pub fn peer_down(&self, peer: &str) {
+        // A reconnect asks again for what its requests need, and a seller that
+        // restarted has lost its scope anyway: do not carry old models over.
+        // Clear before `disconnect`: a new handshake cannot begin until the old one
+        // is disconnected, so it never has its scope cleared, and an old handshake
+        // that still writes after this is undone by `unask`.
+        self.asked.lock().unwrap().remove(peer);
+        self.wanted.lock().unwrap().remove(peer);
         self.connected.disconnect(peer);
     }
     fn owner(&self, peer: &str, id: &str) -> Result<()> {
@@ -508,10 +663,24 @@ impl Engine {
         );
         Ok(())
     }
-    async fn quote(&self, peer: &str) -> Result<Vec<Message>> {
+    /// Quote `peer` a deposit-bearing ticket per model. `only` names the one
+    /// model to refill (the one just consumed); otherwise the models the buyer
+    /// named in its Hello, or every priced model when it named none.
+    async fn quote(&self, peer: &str, only: Option<&str>) -> Result<Vec<Message>> {
         let _quote = self.quotes.lock().await;
         let mut replies = vec![];
+        let wanted: Option<BTreeSet<String>> = self
+            .wanted
+            .lock()
+            .unwrap()
+            .get(peer)
+            .map(|models| models.map.keys().cloned().collect());
         for (model, pricing) in self.service.ledger.pricing()? {
+            if only.is_some_and(|only| only != model)
+                || (only.is_none() && wanted.as_ref().is_some_and(|w| !w.contains(&model)))
+            {
+                continue;
+            }
             if self.tickets.outstanding(peer, &model)? {
                 if let Some(admission) = self.tickets.admission(peer, &model)? {
                     replies.push(serde_json::from_str(&admission)?);
@@ -573,13 +742,14 @@ impl Engine {
         let exchange = event["exchange_id"]
             .as_str()
             .context("exchange id missing")?;
-        let Some((peer, _)) = self.tickets.exchange(exchange)? else {
+        let Some((peer, id)) = self.tickets.exchange(exchange)? else {
             return Ok(None);
         };
         if !self.service.metered_trusted(&peer).await? {
             return Ok(None);
         }
-        let replies = self.quote(&peer).await?;
+        let model = self.tickets.model(&id)?;
+        let replies = self.quote(&peer, model.as_deref()).await?;
         Ok(Some((peer, replies)))
     }
 

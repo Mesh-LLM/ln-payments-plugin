@@ -439,9 +439,14 @@ async fn buyer_dispatch(
     context: &mut PluginContext<'_>,
 ) -> Result<mesh_llm_plugin::openai_exchange::OpenAiExchangeDecision> {
     let model = event["model"].as_str().context("selected model missing")?;
+    // A name a seller would drop from a Hello can never be quoted: fail now, not after the wait.
+    anyhow::ensure!(
+        model.len() <= super::MODEL_NAME_BYTES,
+        "selected model name is too long"
+    );
     let deadline = std::time::Duration::from_secs(28);
     tokio::time::timeout(deadline, async {
-        for message in engine.peer_up(peer).await? {
+        for message in engine.peer_up_for(peer, Some(model)).await? {
             if let Err(error) = send(context, peer, &message).await {
                 engine.peer_down(peer);
                 return Err(error);
