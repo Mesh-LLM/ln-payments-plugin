@@ -119,8 +119,10 @@ fn daily_spend_uses_local_clock_not_wallet_settled_at() -> Result<()> {
         daily_budget_msat: Some(2_000),
         ..Default::default()
     })?;
-    for (id, seed, bad_settled_at) in [("zero-ts", 1u8, Some(0)), ("secs-ts", 2u8, Some(1_764_000_000))]
-    {
+    for (id, seed, bad_settled_at) in [
+        ("zero-ts", 1u8, Some(0)),
+        ("secs-ts", 2u8, Some(1_764_000_000)),
+    ] {
         ledger.propose(&terms(id, 1_000))?;
         ledger.approve(id, now_ms)?;
         let invoice = crate::tests::invoice(seed, 500);

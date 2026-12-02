@@ -237,6 +237,22 @@ impl Fixture {
         self.seller.channel("buyer", paid).await.unwrap();
         id
     }
+    async fn dispatch(&self) -> String {
+        let id = self.prepare().await;
+        self.buyer
+            .channel("seller", Message::Ready { id: id.clone() })
+            .await
+            .unwrap();
+        assert_eq!(
+            self.buyer
+                .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+                .await
+                .unwrap()
+                .decision,
+            Decision::Abstain
+        );
+        id
+    }
 }
 fn gate(exchange: &str, peer: &str) -> Value {
     json!({"phase":"request_received","observation_point":"serving_host_ingress","model":"model","requested_by_node_id":peer,"exchange_id":exchange})
@@ -252,7 +268,7 @@ async fn cold_deposit_gate_final_recovery_and_warm_admission() {
         f.seller.gate(&gate("cold", "buyer")).unwrap().status,
         Some(402)
     );
-    let id = f.prepare().await;
+    let id = f.dispatch().await;
     assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
     assert_eq!(
         f.seller.gate(&gate("x", "attacker")).unwrap().status,
@@ -793,7 +809,7 @@ async fn warm_strike_recovery(withhold_paid: bool) {
 }
 
 async fn seed_warm_standing(f: &Fixture) {
-    f.prepare().await;
+    f.dispatch().await;
     let cold = gate("seed", "buyer");
     assert_eq!(f.seller.gate(&cold).unwrap().decision, Decision::Allow);
     assert!(f.seller.replenish(&cold).await.unwrap().is_some());
@@ -1367,7 +1383,7 @@ async fn reconnect_is_not_held_by_a_wedged_seller_receipt_lookup() {
 #[tokio::test]
 async fn abandonment_cannot_replace_an_accepted_bill() {
     let f = Fixture::new();
-    let id = f.prepare().await;
+    let id = f.dispatch().await;
     f.seller.gate(&gate("x", "buyer")).unwrap();
     let (_, settlement) = f
         .seller
@@ -1594,8 +1610,18 @@ async fn replenish_requotes_only_the_consumed_model() {
         );
     }
     for paid in paid {
-        f.seller.channel("buyer", paid).await.unwrap();
+        for ready in f.seller.channel("buyer", paid).await.unwrap() {
+            f.buyer.channel("seller", ready).await.unwrap();
+        }
     }
+    assert_eq!(
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
     let used = gate("seed", "buyer");
     assert_eq!(f.seller.gate(&used).unwrap().decision, Decision::Allow);
     let (_, refill) = f.seller.replenish(&used).await.unwrap().unwrap();
@@ -1864,7 +1890,7 @@ async fn warm_final_settlement_carries_the_wallet_numbers_and_preimage() {
     use sha2::Digest;
     let f = Fixture::new();
     f.network.receive_fee.store(5, Ordering::SeqCst);
-    f.prepare().await;
+    f.dispatch().await;
     f.seller.gate(&gate("cold", "buyer")).unwrap();
     let (_, settlement) = f
         .seller
@@ -1887,7 +1913,16 @@ async fn warm_final_settlement_carries_the_wallet_numbers_and_preimage() {
         .find(|m| matches!(m, Message::Admission { .. }))
         .unwrap();
     let paid = f.buyer.channel("seller", warm).await.unwrap().remove(0);
-    f.seller.channel("buyer", paid).await.unwrap();
+    let warm_ready = f.seller.channel("buyer", paid).await.unwrap().remove(0);
+    f.buyer.channel("seller", warm_ready).await.unwrap();
+    assert_eq!(
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
 
     let mut events = f.seller.lifecycle.capture();
     f.seller.gate(&gate("warm", "buyer")).unwrap();
@@ -2041,7 +2076,7 @@ async fn received_settlement_reads_only_a_covering_succeeded_inbound_record() {
 #[tokio::test]
 async fn final_settlement_event_survives_a_wallet_that_hangs_on_its_lookup() {
     let f = Fixture::new();
-    f.prepare().await;
+    f.dispatch().await;
     f.seller.gate(&gate("x", "buyer")).unwrap();
     let mut events = f.seller.lifecycle.capture();
     let (_, bill) = f
@@ -2538,4 +2573,248 @@ async fn one_seller_cannot_crowd_out_others_and_expired_entries_free_room() {
         .record_refusal(("late".into(), "model".into()), &pricing);
     assert_eq!(f.buyer.refused.lock().unwrap().len(), 1);
     assert!(f.buyer.rate_refusal("late", "model").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn unsolicited_second_admission_for_same_model_is_rejected_until_dispatched() {
+    let f = Fixture::new();
+    let first = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let paid = f.buyer.channel("seller", first).await.unwrap().remove(0);
+    let ready = f.seller.channel("buyer", paid).await.unwrap().remove(0);
+    f.buyer.channel("seller", ready).await.unwrap();
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+
+    // A malicious seller flooding a second admission with a fresh id for the
+    // same model before the first ticket is dispatched must be rejected.
+    let second_invoice = f
+        .seller
+        .service
+        .wallet()
+        .await
+        .unwrap()
+        .create_invoice(Some(1_000), 600)
+        .await
+        .unwrap();
+    let unsolicited = Message::Admission {
+        terms: AdmissionTerms {
+            id: "flood-2".into(),
+            model: "model".into(),
+            pricing: price(),
+            deposit_msat: 1_000,
+            min_payment_msat: 1_000,
+        },
+        invoice: Some(second_invoice.clone()),
+    };
+    assert!(f.buyer.channel("seller", unsolicited).await.is_err());
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+
+    // Once the buyer dispatches the first ticket, a replenishment admission is
+    // accepted again.
+    assert_eq!(
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    let refill = Message::Admission {
+        terms: AdmissionTerms {
+            id: "refill-2".into(),
+            model: "model".into(),
+            pricing: price(),
+            deposit_msat: 1_000,
+            min_payment_msat: 1_000,
+        },
+        invoice: Some(second_invoice),
+    };
+    assert!(f.buyer.channel("seller", refill).await.is_ok());
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn settlement_for_undispatched_admission_is_rejected_and_dispatched_survives_restart() {
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    f.seller.gate(&gate("x", "buyer")).unwrap();
+    let (_, bill) = f
+        .seller
+        .terminal(&terminal(
+            "x",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    // Buyer never dispatched this admission through `buyer_wait`, so an
+    // unsolicited Settlement must be rejected without paying a final invoice.
+    let bill_copy: Message = serde_json::from_value(serde_json::to_value(&bill).unwrap()).unwrap();
+    assert!(f.buyer.channel("seller", bill_copy).await.is_err());
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+
+    // Now deliver Ready and dispatch the request, then drop and reopen the
+    // buyer on the same ledger directory to confirm the dispatch marker is durable.
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    assert_eq!(
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    let Fixture {
+        seller: _seller,
+        buyer,
+        network,
+        _seller_dir,
+        _buyer_dir,
+    } = f;
+    drop(buyer);
+    let reopened_service = Arc::new(
+        PaymentService::with_provider(_buyer_dir.path(), Arc::new(Wallet(network.clone(), false)))
+            .unwrap(),
+    );
+    let reopened_buyer =
+        Engine::new(reopened_service, "706179", 100_000, _buyer_dir.path()).unwrap();
+    let paid = reopened_buyer
+        .channel("seller", bill)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(matches!(paid, Message::Paid { id: paid_id } if paid_id == id));
+    assert_eq!(network.sends.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn poisoned_replay_cannot_free_buyer_inflight_slot() {
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    // Replay the approved id with poisoned pricing (triggering buyer_cap / terms
+    // mismatch). It must fail without releasing the slot for a fresh admission.
+    let second_invoice = f
+        .seller
+        .service
+        .wallet()
+        .await
+        .unwrap()
+        .create_invoice(Some(1_000), 600)
+        .await
+        .unwrap();
+    let poisoned_rate_replay = Message::Admission {
+        terms: AdmissionTerms {
+            id: id.clone(),
+            model: "model".into(),
+            pricing: Pricing {
+                input_msat_per_million: 999_999_999,
+                output_msat_per_million: 999_999_999,
+                cache_discount_percent: 0,
+            },
+            deposit_msat: 1_000,
+            min_payment_msat: 1_000,
+        },
+        invoice: Some(second_invoice.clone()),
+    };
+    assert!(
+        f.buyer
+            .channel("seller", poisoned_rate_replay)
+            .await
+            .is_err()
+    );
+
+    let altered_terms_replay = Message::Admission {
+        terms: AdmissionTerms {
+            id,
+            model: "model".into(),
+            pricing: Pricing {
+                input_msat_per_million: 999_999,
+                output_msat_per_million: 1_000_000,
+                cache_discount_percent: 0,
+            },
+            deposit_msat: 1_000,
+            min_payment_msat: 1_000,
+        },
+        invoice: Some(second_invoice.clone()),
+    };
+    assert!(
+        f.buyer
+            .channel("seller", altered_terms_replay)
+            .await
+            .is_err()
+    );
+
+    let fresh = Message::Admission {
+        terms: AdmissionTerms {
+            id: "flood-after-poison".into(),
+            model: "model".into(),
+            pricing: price(),
+            deposit_msat: 1_000,
+            min_payment_msat: 1_000,
+        },
+        invoice: Some(second_invoice),
+    };
+    assert!(f.buyer.channel("seller", fresh).await.is_err());
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn deposit_admission_without_invoice_is_rejected_without_reserving_budget() {
+    let f = Fixture::new();
+    f.buyer
+        .service
+        .ledger
+        .set_policy(&Policy {
+            mode: ApprovalMode::Automatic,
+            daily_budget_msat: Some(1_000),
+            ..Default::default()
+        })
+        .unwrap();
+    let bogus = Message::Admission {
+        terms: AdmissionTerms {
+            id: "no-invoice".into(),
+            model: "model".into(),
+            pricing: price(),
+            deposit_msat: 1_000,
+            min_payment_msat: 1_000,
+        },
+        invoice: None,
+    };
+    assert!(f.buyer.channel("seller", bogus).await.is_err());
+    assert_eq!(
+        f.buyer
+            .service
+            .ledger
+            .available_budget(mesh_llm_wallet::now_ms())
+            .unwrap(),
+        1_000
+    );
+}
+
+#[tokio::test]
+async fn buyer_wait_fails_closed_when_ready_flag_lacks_admission_id() {
+    let f = Fixture::new();
+    f.buyer
+        .buyer_ready
+        .lock()
+        .unwrap()
+        .insert(("seller".into(), "model".into()));
+    let decision = f
+        .buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            None,
+            std::time::Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decision.status, Some(402));
 }

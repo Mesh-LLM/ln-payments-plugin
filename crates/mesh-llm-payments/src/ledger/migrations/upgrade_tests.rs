@@ -151,6 +151,38 @@ fn schema_5_metered_records_gain_an_empty_model() -> Result<()> {
 }
 
 #[test]
+fn schema_6_approved_metered_buyer_requests_are_marked_dispatched() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("../schema.sql"))?;
+    c.execute_batch(
+        "INSERT INTO requests VALUES ('open','{}','approved',10000,0);
+         INSERT INTO settings VALUES ('metered-payer/open','{}');
+         INSERT INTO requests VALUES ('done','{}','completed',10000,1000);
+         INSERT INTO settings VALUES ('metered-payer/done','{}');",
+    )?;
+    c.pragma_update(None, "user_version", 6)?;
+    initialize(&mut c)?;
+    assert_eq!(version(&c), VERSION);
+    let open: Option<String> = c
+        .query_row(
+            "SELECT value FROM settings WHERE key='metered-dispatched/open'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let done: Option<String> = c
+        .query_row(
+            "SELECT value FROM settings WHERE key='metered-dispatched/done'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert_eq!(open.as_deref(), Some("1"));
+    assert_eq!(done, None);
+    Ok(())
+}
+
+#[test]
 fn corrupt_file_is_not_replaced() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("payments.sqlite3");

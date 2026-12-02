@@ -50,8 +50,8 @@ impl PaymentService {
             admission.deposit_msat <= self.ledger.admission_deposit_msat()?,
             "seller deposit exceeds this node's configured deposit"
         );
-        self.authorize_terms(&terms).await?;
-        self.save_admission(&admission)
+        self.ledger
+            .accept_metered_admission(&terms, &admission, crate::now_ms())
     }
 
     /// Pay the deposit of an accepted admission. The amount is the admission's
@@ -65,6 +65,15 @@ impl PaymentService {
             .admission(&request_id)?
             .context("unknown metered admission")?;
         ensure!(admission.deposit_msat > 0, "admission required no deposit");
+        if !self.ledger.has_segment_charge(&request_id, 0)?
+            && self
+                .ledger
+                .request_terms(&request_id)?
+                .is_some_and(|terms| terms.expires_at_ms <= crate::now_ms())
+        {
+            self.ledger.fail_uncharged_authorization(&request_id)?;
+            anyhow::bail!("metered admission expired before deposit started");
+        }
         self.pay_metered(&request_id, 0, admission.deposit_msat, invoice)
             .await
     }
@@ -223,16 +232,6 @@ impl PaymentService {
         match self.ledger.get_setting(&key)? {
             Some(existing) => ensure!(existing == payee, "receiving wallet changed"),
             None => self.ledger.set_setting(&key, payee)?,
-        }
-        Ok(())
-    }
-
-    fn save_admission(&self, admission: &AdmissionTerms) -> Result<()> {
-        let key = admission_key(&admission.id);
-        let value = serde_json::to_string(admission)?;
-        match self.ledger.get_setting(&key)? {
-            Some(existing) => ensure!(existing == value, "admission changed"),
-            None => self.ledger.set_setting(&key, &value)?,
         }
         Ok(())
     }

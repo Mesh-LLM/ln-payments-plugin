@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 
+#[cfg(test)]
 use mesh_llm_payments_types::RequestTerms;
 use mesh_llm_payments_types::contract::{
     CancelRequest, CancelStage, ReconcileResponse, RoutingBudgetRequest, RoutingBudgetResponse,
@@ -62,6 +63,7 @@ impl PaymentService {
     }
 
     /// Propose and approve `terms` against policy and the daily budget.
+    #[cfg(test)]
     pub(crate) async fn authorize_terms(&self, terms: &RequestTerms) -> Result<()> {
         self.await_authorization(terms).await
     }
