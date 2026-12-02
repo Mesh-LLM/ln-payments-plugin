@@ -2,7 +2,9 @@
 //! published on a local channel to the other plugins on this node. The same
 //! event contract mesh-llm's host emitted before payments moved into this
 //! plugin; never a ledger, replay service or payment authority.
-use mesh_llm_payments_types::{contract::SettledReceived, metered_wire::AdmissionTerms};
+use mesh_llm_payments_types::{
+    contract::SettledReceived, metered_wire::AdmissionTerms, pricing::Pricing,
+};
 use mesh_llm_plugin::PluginContext;
 use mesh_llm_wallet::{
     invoice::Invoice,
@@ -62,27 +64,61 @@ pub struct Event {
     /// Bearer evidence: `Debug` redacts it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preimage: Option<String>,
+    /// The accepted terms' model and rates, on `terms_accepted` only: what
+    /// the selected seller charges, as the terms the payer accepted state it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_msat_per_million: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_msat_per_million: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_discount_percent: Option<u8>,
 }
 
 /// Like a derived `Debug`, but `preimage` prints as `<redacted>`: it is bearer
 /// proof of payment and must not reach logs.
 impl std::fmt::Debug for Event {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            exchange_id,
+            event_ref,
+            terms_digest,
+            role,
+            phase,
+            source,
+            settlement,
+            segment,
+            payment_hash,
+            amount_msat,
+            tokens,
+            credited_msat,
+            fee_msat,
+            preimage,
+            model,
+            input_msat_per_million,
+            output_msat_per_million,
+            cache_discount_percent,
+        } = self;
         f.debug_struct("Event")
-            .field("exchange_id", &self.exchange_id)
-            .field("event_ref", &self.event_ref)
-            .field("terms_digest", &self.terms_digest)
-            .field("role", &self.role)
-            .field("phase", &self.phase)
-            .field("source", &self.source)
-            .field("settlement", &self.settlement)
-            .field("segment", &self.segment)
-            .field("payment_hash", &self.payment_hash)
-            .field("amount_msat", &self.amount_msat)
-            .field("tokens", &self.tokens)
-            .field("credited_msat", &self.credited_msat)
-            .field("fee_msat", &self.fee_msat)
-            .field("preimage", &self.preimage.as_ref().map(|_| "<redacted>"))
+            .field("exchange_id", exchange_id)
+            .field("event_ref", event_ref)
+            .field("terms_digest", terms_digest)
+            .field("role", role)
+            .field("phase", phase)
+            .field("source", source)
+            .field("settlement", settlement)
+            .field("segment", segment)
+            .field("payment_hash", payment_hash)
+            .field("amount_msat", amount_msat)
+            .field("tokens", tokens)
+            .field("credited_msat", credited_msat)
+            .field("fee_msat", fee_msat)
+            .field("preimage", &preimage.as_ref().map(|_| "<redacted>"))
+            .field("model", model)
+            .field("input_msat_per_million", input_msat_per_million)
+            .field("output_msat_per_million", output_msat_per_million)
+            .field("cache_discount_percent", cache_discount_percent)
             .finish()
     }
 }
@@ -94,6 +130,8 @@ pub struct Exchange {
     exchange_id: String,
     terms_digest: String,
     role: Role,
+    model: String,
+    pricing: Pricing,
 }
 
 impl Exchange {
@@ -102,6 +140,8 @@ impl Exchange {
             exchange_id: exchange_id.into(),
             terms_digest: terms_digest(exchange_id, terms)?,
             role,
+            model: terms.model.clone(),
+            pricing: terms.pricing.clone(),
         })
     }
 
@@ -113,7 +153,10 @@ impl Exchange {
             None,
             None,
             cap,
-            Extra::default(),
+            Extra {
+                terms: true,
+                ..Extra::default()
+            },
         )
     }
 
@@ -166,6 +209,7 @@ impl Exchange {
             Some(invoice.payment_hash.clone()),
             invoice.amount_msat.unwrap_or(0),
             Extra {
+                terms: false,
                 tokens: None,
                 credited_msat: settled.credited_msat,
                 fee_msat: settled.fee_msat,
@@ -246,6 +290,11 @@ impl Exchange {
             credited_msat: extra.credited_msat,
             fee_msat: extra.fee_msat,
             preimage,
+            model: extra.terms.then(|| self.model.clone()),
+            input_msat_per_million: extra.terms.then_some(self.pricing.input_msat_per_million),
+            output_msat_per_million: extra.terms.then_some(self.pricing.output_msat_per_million),
+            cache_discount_percent: (extra.terms && self.pricing.cache_discount_percent != 0)
+                .then_some(self.pricing.cache_discount_percent),
         };
         event.event_ref = digest(&serde_json::to_value(&event).ok()?)?;
         Some(event)
@@ -254,6 +303,8 @@ impl Exchange {
 
 #[derive(Clone, Default)]
 struct Extra {
+    /// Carry the accepted terms' model and rates (`terms_accepted`).
+    terms: bool,
     tokens: Option<u64>,
     credited_msat: Option<u64>,
     fee_msat: Option<u64>,
