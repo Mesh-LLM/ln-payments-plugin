@@ -1101,6 +1101,20 @@ impl Engine {
             max_total_msat
         })
     }
+    /// Periodically reconcile pending buyer charges (including manual sends)
+    /// and request recovery for still-open admissions on connected sellers so
+    /// dropped settlements resolve without waiting for a reconnect.
+    pub(crate) async fn reconcile_buyer_tick(&self) -> Result<Vec<(String, Message)>> {
+        let approved = self.service.reconcile_buyer().await?.approved;
+        let mut replies = Vec::new();
+        for terms in approved {
+            if self.connected.is_connected(&terms.peer) {
+                replies.push((terms.peer, Message::Recover { id: terms.id }));
+            }
+        }
+        Ok(replies)
+    }
+
     pub async fn peer_up(&self, peer: &str) -> Result<Vec<Message>> {
         self.peer_up_for(peer, None).await
     }

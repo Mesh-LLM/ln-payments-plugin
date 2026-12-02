@@ -3624,3 +3624,41 @@ async fn paid_for_discarded_ticket_does_not_wait_and_paid_refresh_is_paced() {
     assert!(replies.is_empty());
     assert!(started.elapsed() < std::time::Duration::from_millis(50));
 }
+
+#[tokio::test]
+async fn periodic_buyer_reconcile_recovers_dropped_settlement_while_connected() {
+    let f = Fixture::new();
+    // Connect buyer to seller so `connected` tracks seller as live.
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let id = f.prepare().await;
+    f.seller.gate(&gate("dropped-bill", "buyer")).unwrap();
+    // Seller bills the request, but the Settlement message is dropped in transit.
+    let _dropped = f
+        .seller
+        .terminal(&terminal(
+            "dropped-bill",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Periodic buyer reconciliation asks the connected seller to recover `id`.
+    let requests = f.buyer.reconcile_buyer_tick().await.unwrap();
+    assert!(matches!(
+        &requests[..],
+        [(peer, Message::Recover { id: rec_id })] if peer == "seller" && rec_id == &id
+    ));
+    let (_, recover) = requests.into_iter().next().unwrap();
+    let settlement = f.seller.channel("buyer", recover).await.unwrap().remove(0);
+    let paid = f.buyer.channel("seller", settlement).await.unwrap().remove(0);
+    f.seller.channel("buyer", paid).await.unwrap();
+    assert_eq!(
+        f.seller
+            .service
+            .ledger
+            .metered_unpaid_finals("buyer")
+            .unwrap(),
+        0
+    );
+}
