@@ -248,7 +248,7 @@ async fn start(
     }
     engine.lifecycle.attach(context.owned());
     engine.start().await?;
-    observe_receipts(Arc::downgrade(&engine));
+    observe_receipts(Arc::downgrade(&engine), Some(context.owned()));
     Ok(())
 }
 
@@ -498,7 +498,10 @@ async fn buyer_dispatch(
     engine.buyer_wait(peer, model, exchange, remaining).await
 }
 
-pub(crate) fn observe_receipts(engine: std::sync::Weak<Engine>) {
+pub(crate) fn observe_receipts(
+    engine: std::sync::Weak<Engine>,
+    mut context: Option<PluginContext<'static>>,
+) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -515,7 +518,15 @@ pub(crate) fn observe_receipts(engine: std::sync::Weak<Engine>) {
             )
             .await
             {
-                Ok(Ok(())) => {}
+                Ok(Ok(replies)) => {
+                    if let Some(context) = context.as_mut() {
+                        for (peer, message) in replies {
+                            if let Err(error) = send(context, &peer, &message).await {
+                                record_error(&error);
+                            }
+                        }
+                    }
+                }
                 Ok(Err(error)) => record_error(&error),
                 Err(error) => record_error(&anyhow::Error::new(error)),
             }

@@ -911,7 +911,7 @@ async fn settle_while_withholding_notification(
         return None;
     }
     // Run the actual background observer; no explicit refresh or Paid wakes ingress.
-    crate::runtime::observe_receipts(Arc::downgrade(&f.seller));
+    crate::runtime::observe_receipts(Arc::downgrade(&f.seller), None);
     Some(paid)
 }
 
@@ -3178,4 +3178,48 @@ async fn short_deadline_does_not_cache_unknown_peer_as_free() {
         .unwrap();
     assert_eq!(decision.status, Some(402));
     assert!(!f.buyer.is_free_peer_cached("slow-unknown"));
+}
+
+#[tokio::test]
+async fn receipt_sweep_readies_paid_deposit_and_notifies_buyer_when_paid_dropped() {
+    let f = Fixture::new();
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission { terms, .. } = &admission else {
+        panic!("expected admission");
+    };
+    let id = terms.id.clone();
+    // Buyer pays the cold deposit, but its `Paid` message is dropped in transit.
+    let _dropped_paid = f.buyer.channel("seller", admission).await.unwrap();
+    assert_eq!(
+        f.seller.gate(&gate("req-1", "buyer")).unwrap().status,
+        Some(402)
+    );
+
+    // Background receipt sweep observes the deposit, readies the ticket, and
+    // returns `Message::Ready` to notify the buyer.
+    let replies = f.seller.refresh_receipts().await.unwrap();
+    assert!(matches!(
+        &replies[..],
+        [(peer, Message::Ready { id: ready_id })] if peer == "buyer" && ready_id == &id
+    ));
+    for (_, reply) in replies {
+        f.buyer.channel("seller", reply).await.unwrap();
+    }
+    assert_eq!(
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert_eq!(
+        f.seller.gate(&gate("req-1", "buyer")).unwrap().decision,
+        Decision::Allow
+    );
 }
