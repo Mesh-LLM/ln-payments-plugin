@@ -467,6 +467,37 @@ impl Ledger {
             .is_some())
     }
 
+    /// Whether the ledger holds an approved, undispatched metered buyer
+    /// admission for `(peer, model)` that the seller may still honor (either a
+    /// zero-deposit warm admission or one whose deposit was started or paid).
+    pub fn has_open_metered_admission(&self, peer: &str, model: &str) -> Result<bool> {
+        Ok(self.lock()?.query_row(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM requests r
+                 JOIN settings s ON s.key = 'metered-payer/' || r.id
+                 WHERE r.state = 'approved'
+                   AND json_extract(r.terms, '$.peer') = ?1
+                   AND json_extract(r.terms, '$.model') = ?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM settings d
+                       WHERE d.key = 'metered-dispatched/' || r.id
+                   )
+                   AND (
+                       CAST(json_extract(s.value, '$.deposit_msat') AS INTEGER) = 0
+                       OR EXISTS (
+                           SELECT 1 FROM charges c
+                           WHERE c.request_id = r.id
+                             AND c.segment = 0
+                             AND c.state IN ('pending', 'succeeded')
+                       )
+                   )
+             )",
+            params![peer, model],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn approve(&self, id: &str, now_ms: u64) -> Result<()> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;

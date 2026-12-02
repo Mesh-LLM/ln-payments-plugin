@@ -481,18 +481,21 @@ async fn buyer_dispatch(
         "selected model name is too long"
     );
     let deadline = std::time::Duration::from_secs(28);
-    tokio::time::timeout(deadline, async {
+    let until = tokio::time::Instant::now() + deadline;
+    tokio::time::timeout_at(until, async {
         for message in engine.peer_up_for(peer, Some(model)).await? {
             if let Err(error) = send(context, peer, &message).await {
                 engine.peer_down(peer);
                 return Err(error);
             }
         }
-        let exchange = event["exchange_id"].as_str();
-        engine.buyer_wait(peer, model, exchange, deadline).await
+        Ok::<_, anyhow::Error>(())
     })
     .await
-    .context("seller admission deadline exceeded")?
+    .context("seller handshake deadline exceeded")??;
+    let exchange = event["exchange_id"].as_str();
+    let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+    engine.buyer_wait(peer, model, exchange, remaining).await
 }
 
 pub(crate) fn observe_receipts(engine: std::sync::Weak<Engine>) {
@@ -573,20 +576,23 @@ fn control_operations(slot: EngineSlot) -> mesh_llm_plugin::OperationRouter {
             Box::pin(async move {
                 let engine = engine_of(&slot)?;
                 let command: mesh_llm_payments::control::ControlCommand = request.arguments()?;
-                let pricing_change = match &command {
-                    mesh_llm_payments::control::ControlCommand::SetPricing { model, value } => {
-                        Some((model.clone(), value.is_some()))
+                let pricing_model = match &command {
+                    mesh_llm_payments::control::ControlCommand::SetPricing { model, .. } => {
+                        Some(model.clone())
                     }
                     _ => None,
                 };
                 // Durable settlement continues even if the caller goes away.
-                let result = tokio::spawn(async move { engine.service.control(command).await })
-                    .await
-                    .map_err(|error| anyhow::anyhow!(error))
-                    .and_then(|result| result);
+                let control_engine = engine.clone();
+                let result =
+                    tokio::spawn(async move { control_engine.service.control(command).await })
+                        .await
+                        .map_err(|error| anyhow::anyhow!(error))
+                        .and_then(|result| result);
                 if result.is_ok()
-                    && let Some((model, priced)) = pricing_change
+                    && let Some(model) = pricing_model
                 {
+                    let priced = engine.service.ledger.pricing()?.contains_key(&model);
                     let channels: &[(&str, &[u8])] = if priced { &[(CHANNEL, &[])] } else { &[] };
                     if let Err(error) = context.require_channels_for_model(&model, channels).await {
                         return Ok(rmcp::model::CallToolResult::structured_error(

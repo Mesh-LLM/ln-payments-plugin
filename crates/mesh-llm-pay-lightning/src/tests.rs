@@ -1656,13 +1656,12 @@ async fn hello_naming_only_unpriced_models_gets_no_quote() {
         )
         .await
         .unwrap();
-    assert!(
-        f.seller
-            .channel("buyer", Message::Quote)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let replies = f.seller.channel("buyer", Message::Quote).await.unwrap();
+    assert!(admission_models(&replies).is_empty());
+    assert!(matches!(
+        &replies[..],
+        [Message::Unpriced { model }] if model == "not-priced"
+    ));
 }
 
 /// Every buyer Quote follows its Hello, so a seller that lost the peer's scope
@@ -2879,11 +2878,25 @@ async fn peer_down_clears_ready_tickets_and_final_paid_never_sends_ready() {
         f.buyer
             .channel("seller", Message::Ready { id: id.clone() })
             .await
-            .is_err(),
-        "Ready for a completed admission must be rejected"
+            .unwrap()
+            .is_empty(),
+        "stale Ready from older seller is ignored silently without creating a phantom ticket"
+    );
+    assert_eq!(
+        f.buyer
+            .buyer_wait(
+                "seller",
+                "model",
+                None,
+                std::time::Duration::from_millis(10),
+            )
+            .await
+            .unwrap()
+            .status,
+        Some(402)
     );
     // Even after a buyer restart (empty ready_seen), a stale Ready for the
-    // completed id is still rejected via ledger state.
+    // completed id still creates no phantom ticket via ledger state.
     let Fixture {
         buyer,
         network,
@@ -2908,7 +2921,21 @@ async fn peer_down_clears_ready_tickets_and_final_paid_never_sends_ready() {
         reopened
             .channel("seller", Message::Ready { id })
             .await
-            .is_err()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reopened
+            .buyer_wait(
+                "seller",
+                "model",
+                None,
+                std::time::Duration::from_millis(10),
+            )
+            .await
+            .unwrap()
+            .status,
+        Some(402)
     );
 }
 
@@ -2916,10 +2943,9 @@ async fn peer_down_clears_ready_tickets_and_final_paid_never_sends_ready() {
 async fn concurrent_ready_tickets_for_same_model_are_queued_without_overwrite() {
     let f = Fixture::new();
     let id1 = f.prepare().await;
-    f.buyer
-        .channel("seller", Message::Ready { id: id1.clone() })
-        .await
-        .unwrap();
+    // Simulate a reconnect before dispatch: the seller still has `id1` and also
+    // issues a fresh `id2`, then confirms both with `Ready`.
+    f.buyer.peer_down("seller");
     let second_invoice = f
         .seller
         .service
@@ -2930,6 +2956,7 @@ async fn concurrent_ready_tickets_for_same_model_are_queued_without_overwrite() 
         .await
         .unwrap();
     let id2 = "second-ready".to_string();
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
     f.buyer
         .channel(
             "seller",
@@ -2944,6 +2971,10 @@ async fn concurrent_ready_tickets_for_same_model_are_queued_without_overwrite() 
                 invoice: Some(second_invoice),
             },
         )
+        .await
+        .unwrap();
+    f.buyer
+        .channel("seller", Message::Ready { id: id1 })
         .await
         .unwrap();
     f.buyer
@@ -2972,4 +3003,179 @@ async fn concurrent_ready_tickets_for_same_model_are_queued_without_overwrite() 
         .await
         .unwrap();
     assert_eq!(empty.status, Some(402));
+}
+
+#[tokio::test]
+async fn automatic_buyer_allows_unpriced_models_and_free_peers_without_plugin() {
+    let mut f = Fixture::new();
+    f.buyer.buy_peers.clear();
+    f.buyer
+        .set_free_peer_probe(std::time::Duration::from_millis(50));
+
+    // 1. Peer WITH pay-lightning serving an unpriced model answers Unpriced,
+    //    and buyer_wait abstains immediately instead of waiting out the deadline.
+    let opening = f
+        .buyer
+        .peer_up_for("seller", Some("free-model"))
+        .await
+        .unwrap();
+    let mut replies = Vec::new();
+    for message in opening {
+        replies.extend(f.seller.channel("buyer", message).await.unwrap());
+    }
+    for reply in replies {
+        f.buyer.channel("seller", reply).await.unwrap();
+    }
+    let started = std::time::Instant::now();
+    let decision = f
+        .buyer
+        .buyer_wait(
+            "seller",
+            "free-model",
+            None,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decision.decision, Decision::Abstain);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+    // 2. Peer WITHOUT pay-lightning never replies on pay.ln.v1: after the short
+    //    probe window, buyer_wait abstains and caches it as free.
+    f.buyer
+        .peer_up_for("free-peer", Some("free-model"))
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let decision = f
+        .buyer
+        .buyer_wait(
+            "free-peer",
+            "free-model",
+            None,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decision.decision, Decision::Abstain);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    // Cached free peer abstains immediately on follow-up requests.
+    let started = std::time::Instant::now();
+    let second = f
+        .buyer
+        .buyer_wait(
+            "free-peer",
+            "free-model",
+            None,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.decision, Decision::Abstain);
+    assert!(started.elapsed() < std::time::Duration::from_millis(20));
+}
+
+#[tokio::test]
+async fn buyer_refusal_survives_peer_down_when_open_admission_exists() {
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id })
+        .await
+        .unwrap();
+    // Disconnect clears in-memory ready_ids / buyer_ready, then policy turns
+    // off buying. Because the seller may still honor the paid ticket,
+    // buyer_refusal must still return 402 instead of letting the route through.
+    f.buyer.peer_down("seller");
+    f.buyer
+        .service
+        .ledger
+        .set_policy(&Policy {
+            mode: ApprovalMode::FreeOnly,
+            daily_budget_msat: None,
+            ..Default::default()
+        })
+        .unwrap();
+    let refusal = f.buyer.buyer_refusal("seller", "model").await;
+    assert_eq!(refusal.and_then(|d| d.status), Some(402));
+}
+
+#[tokio::test]
+async fn unpriced_cannot_bypass_ready_ticket_ceiling_and_requotes_after_ttl() {
+    let mut f = Fixture::new();
+    f.buyer
+        .set_unpriced_ttl(std::time::Duration::from_millis(30));
+
+    // A ready ticket above the lowered ceiling must still be refused (403)
+    // even if the seller later sends Unpriced for the same model.
+    ready_ticket(&f).await;
+    f.buyer.buying.clear();
+    set_ceiling(&f, Some(1_000), Some(1_000));
+    f.buyer
+        .channel(
+            "seller",
+            Message::Unpriced {
+                model: "model".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let decision = f
+        .buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            None,
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+    assert_rate_refused(&decision, &f.buyer.header);
+
+    // An Unpriced entry expires after UNPRICED_TTL so a runtime pricing change
+    // triggers a fresh quote without needing a reconnect.
+    let opening = f
+        .buyer
+        .peer_up_for("seller", Some("later-priced"))
+        .await
+        .unwrap();
+    for msg in opening {
+        for reply in f.seller.channel("buyer", msg).await.unwrap() {
+            if matches!(reply, Message::Unpriced { .. }) {
+                f.buyer.channel("seller", reply).await.unwrap();
+            }
+        }
+    }
+    assert!(f.buyer.is_buyer_unpriced("seller", "later-priced"));
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert!(!f.buyer.is_buyer_unpriced("seller", "later-priced"));
+    let requote = f
+        .buyer
+        .peer_up_for("seller", Some("later-priced"))
+        .await
+        .unwrap();
+    assert!(
+        requote.iter().any(|m| matches!(m, Message::Quote)),
+        "expired Unpriced entry must trigger a fresh Quote"
+    );
+}
+
+#[tokio::test]
+async fn short_deadline_does_not_cache_unknown_peer_as_free() {
+    let mut f = Fixture::new();
+    f.buyer.buy_peers.clear();
+    f.buyer
+        .set_free_peer_probe(std::time::Duration::from_secs(5));
+    let decision = f
+        .buyer
+        .buyer_wait(
+            "slow-unknown",
+            "model",
+            None,
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decision.status, Some(402));
+    assert!(!f.buyer.is_free_peer_cached("slow-unknown"));
 }

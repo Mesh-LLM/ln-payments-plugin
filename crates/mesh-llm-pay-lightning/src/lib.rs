@@ -130,6 +130,12 @@ pub enum Message {
     DepositFailed {
         id: String,
     },
+    /// Seller to buyer: a model named in `Hello` is not priced (free), so
+    /// automatic-mode buyers can dispatch immediately instead of waiting for
+    /// a `Ready` that will never arrive.
+    Unpriced {
+        model: String,
+    },
 }
 
 impl Message {
@@ -144,9 +150,19 @@ impl Message {
             Self::Recover { .. } => "recover",
             Self::Abandoned { .. } => "abandoned",
             Self::DepositFailed { .. } => "deposit_failed",
+            Self::Unpriced { .. } => "unpriced",
         }
     }
 }
+
+/// How long an automatic-mode buyer waits for any `pay.ln.v1` reply from an
+/// unknown peer before treating it as a free peer without this plugin.
+const FREE_PEER_PROBE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long an explicit `Unpriced` answer is cached before re-quoting the
+/// seller so runtime pricing changes take effect without a reconnect.
+const UNPRICED_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Maximum queued ready tickets retained per `(seller, model)`.
+const MAX_READY_PER_MODEL: usize = 32;
 
 /// How long a refused seller rate is answered from the local record before the
 /// seller is asked for a fresh quote.
@@ -173,6 +189,16 @@ pub struct Engine {
     /// dispatch for each `(seller, model)`. Prevents a seller from flooding
     /// concurrent unsolicited admissions before the current ticket is used.
     buyer_inflight: std::sync::Mutex<BTreeMap<(String, String), String>>,
+    /// Buyer: models each seller explicitly reported as unpriced (free), with
+    /// the timestamp recorded so runtime pricing changes are re-queried after
+    /// `UNPRICED_TTL`.
+    buyer_unpriced: std::sync::Mutex<Recent<Recent<std::time::Instant>>>,
+    /// Buyer: peers that never answered `pay.ln.v1` within the probe window
+    /// (free peers without this plugin), cached until disconnect or any
+    /// incoming `pay.ln.v1` message from that peer.
+    free_peers: std::sync::Mutex<Recent<()>>,
+    free_peer_probe: std::time::Duration,
+    unpriced_ttl: std::time::Duration,
     buyer_ready: std::sync::Mutex<BTreeSet<(String, String)>>,
     /// The ready admissions each `buyer_ready` entry stands for, in arrival order.
     ready_ids: std::sync::Mutex<BTreeMap<(String, String), VecDeque<String>>>,
@@ -213,6 +239,10 @@ impl Engine {
             wanted: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             asked: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             buyer_inflight: Default::default(),
+            buyer_unpriced: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            free_peers: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            free_peer_probe: FREE_PEER_PROBE,
+            unpriced_ttl: UNPRICED_TTL,
             buyer_ready: Default::default(),
             ready_ids: Default::default(),
             refused: Default::default(),
@@ -296,6 +326,7 @@ impl Engine {
 
     pub async fn channel(&self, peer: &str, message: Message) -> Result<Vec<Message>> {
         self.known.lock().unwrap().insert(peer.into());
+        self.free_peers.lock().unwrap().remove(peer);
         match message {
             Message::Hello { version, models } => self.receive_hello(peer, version, models),
             Message::Quote => self.quote(peer, None).await,
@@ -382,7 +413,56 @@ impl Engine {
                 self.tickets.discard_unpaid(&id, peer)?;
                 Ok(vec![])
             }
+            Message::Unpriced { model } => self.receive_unpriced(peer, model),
         }
+    }
+    /// Buyer: remember that `peer` explicitly serves `model` without pricing.
+    fn receive_unpriced(&self, peer: &str, model: String) -> Result<Vec<Message>> {
+        if model.len() <= MODEL_NAME_BYTES {
+            let now = std::time::Instant::now();
+            let mut unpriced = self.buyer_unpriced.lock().unwrap();
+            let models = unpriced.touch(peer, || Recent::new(WANTED_MODELS));
+            *models.touch(&model, || now) = now;
+            drop(unpriced);
+            self.changed.notify_waiters();
+        }
+        Ok(vec![])
+    }
+    fn is_buyer_unpriced(&self, peer: &str, model: &str) -> bool {
+        self.buyer_unpriced
+            .lock()
+            .unwrap()
+            .get(peer)
+            .and_then(|models| models.get(model))
+            .is_some_and(|at| at.elapsed() < self.unpriced_ttl)
+    }
+    /// Remove an expired `Unpriced` entry for `(peer, model)` and report
+    /// whether one expired, so `peer_up_for` re-quotes the seller.
+    fn clear_expired_unpriced(&self, peer: &str, model: &str) -> bool {
+        let mut unpriced = self.buyer_unpriced.lock().unwrap();
+        let Some(models) = unpriced.map.get_mut(peer) else {
+            return false;
+        };
+        if models
+            .get(model)
+            .is_some_and(|at| at.elapsed() >= self.unpriced_ttl)
+        {
+            models.remove(model);
+            true
+        } else {
+            false
+        }
+    }
+    fn is_free_peer_cached(&self, peer: &str) -> bool {
+        self.free_peers.lock().unwrap().get(peer).is_some()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_free_peer_probe(&mut self, probe: std::time::Duration) {
+        self.free_peer_probe = probe;
+    }
+    #[cfg(test)]
+    pub(crate) fn set_unpriced_ttl(&mut self, ttl: std::time::Duration) {
+        self.unpriced_ttl = ttl;
     }
     /// Seller: remember the models `peer` named, for `quote`.
     fn receive_hello(&self, peer: &str, version: u32, models: Vec<String>) -> Result<Vec<Message>> {
@@ -538,6 +618,9 @@ impl Engine {
         // The seller may quote a model this node never asked it for (a Quote
         // that overtook its Hello, or an older seller). Pay only for the
         // models asked; with none asked, an unsolicited admission is not paid.
+        if let Some(models) = self.buyer_unpriced.lock().unwrap().map.get_mut(peer) {
+            models.remove(&terms.model);
+        }
         if let Message::Hello { models, .. } = self.hello(peer)
             && !models.contains(&terms.model)
         {
@@ -662,20 +745,24 @@ impl Engine {
             .request_terms(&id)?
             .context("unknown ready ticket")?;
         ensure!(terms.peer == peer, "ready from wrong seller");
-        ensure!(
-            self.service.ledger.request_state(&id)?.as_deref() == Some("approved"),
-            "ready ticket is no longer open"
-        );
+        // Older sellers still emit `Ready` in response to a post-settlement
+        // `Paid`. Ignore closed or already-dispatched tickets silently so
+        // mixed-version peers do not log errors or create phantom tickets.
+        if self.service.ledger.request_state(&id)?.as_deref() != Some("approved")
+            || self.service.ledger.is_metered_dispatched(&id)?
+        {
+            return Ok(vec![]);
+        }
         if self.ready_seen.lock().unwrap().insert(id.clone()) {
             let key = (peer.to_owned(), terms.model);
-            self.ready_ids
-                .lock()
-                .unwrap()
-                .entry(key.clone())
-                .or_default()
-                .push_back(id);
-            self.buyer_ready.lock().unwrap().insert(key);
-            self.changed.notify_waiters();
+            let mut ready_ids = self.ready_ids.lock().unwrap();
+            let queue = ready_ids.entry(key.clone()).or_default();
+            if queue.len() < MAX_READY_PER_MODEL {
+                queue.push_back(id);
+                drop(ready_ids);
+                self.buyer_ready.lock().unwrap().insert(key);
+                self.changed.notify_waiters();
+            }
         }
         Ok(vec![])
     }
@@ -784,11 +871,14 @@ impl Engine {
         // not start a duplicate payment or send another hello/recover sequence.
         let _handshake = self.connected.handshake.lock().await;
         let Some(epoch) = self.connected.begin(peer) else {
-            // Connected already: quote again after a failed deposit, or when
-            // this is the first request for a model the seller was not asked for.
+            // Connected already: quote again after a failed deposit, when a
+            // cached `Unpriced` entry expired, or when this is the first
+            // request for a model the seller was not asked for.
             let new_model = model.is_some_and(|model| self.ask(peer, model));
+            let expired_unpriced =
+                model.is_some_and(|model| self.clear_expired_unpriced(peer, model));
             let requote = self.requote.lock().unwrap().remove(peer);
-            if new_model || requote {
+            if new_model || expired_unpriced || requote {
                 return Ok(self.scoped_quote(peer));
             }
             return Ok(vec![]);
@@ -839,6 +929,8 @@ impl Engine {
             .lock()
             .unwrap()
             .retain(|(seller, _), _| seller != peer);
+        self.buyer_unpriced.lock().unwrap().remove(peer);
+        self.free_peers.lock().unwrap().remove(peer);
         let cleared: Vec<String> = {
             let mut ready_ids = self.ready_ids.lock().unwrap();
             let mut removed = Vec::new();
@@ -888,14 +980,15 @@ impl Engine {
             .unwrap()
             .get(peer)
             .map(|models| models.map.keys().cloned().collect());
-        for (model, pricing) in self.service.ledger.pricing()? {
+        let pricing = self.service.ledger.pricing()?;
+        for (model, pricing) in &pricing {
             if only.is_some_and(|only| only != model)
-                || (only.is_none() && wanted.as_ref().is_some_and(|w| !w.contains(&model)))
+                || (only.is_none() && wanted.as_ref().is_some_and(|w| !w.contains(model)))
             {
                 continue;
             }
-            if self.tickets.outstanding(peer, &model)? {
-                if let Some(admission) = self.tickets.admission(peer, &model)? {
+            if self.tickets.outstanding(peer, model)? {
+                if let Some(admission) = self.tickets.admission(peer, model)? {
                     replies.push(serde_json::from_str(&admission)?);
                 }
                 continue;
@@ -927,12 +1020,12 @@ impl Engine {
                 } => (0, min_payment_msat, None),
                 _ => continue,
             };
-            self.tickets.insert(&id, peer, &model)?;
+            self.tickets.insert(&id, peer, model)?;
             let message = Message::Admission {
                 terms: AdmissionTerms {
                     id: id.clone(),
-                    model,
-                    pricing,
+                    model: model.clone(),
+                    pricing: pricing.clone(),
                     deposit_msat,
                     min_payment_msat,
                 },
@@ -941,6 +1034,17 @@ impl Engine {
             self.tickets
                 .save_admission(&id, &serde_json::to_string(&message)?)?;
             replies.push(message);
+        }
+        if only.is_none()
+            && let Some(wanted) = &wanted
+        {
+            for model in wanted {
+                if !pricing.contains_key(model) {
+                    replies.push(Message::Unpriced {
+                        model: model.clone(),
+                    });
+                }
+            }
         }
         Ok(replies)
     }
@@ -985,7 +1089,13 @@ impl Engine {
             return None;
         }
         let key = (peer.to_owned(), model.to_owned());
-        if self.buyer_ready.lock().unwrap().contains(&key) {
+        if self.buyer_ready.lock().unwrap().contains(&key)
+            || self
+                .service
+                .ledger
+                .has_open_metered_admission(peer, model)
+                .unwrap_or(true)
+        {
             return Some(payment_required());
         }
         Some(OpenAiExchangeDecision::default())
@@ -1080,7 +1190,12 @@ impl Engine {
     }
     /// The refusal for a claimed ready ticket whose terms exceed the current
     /// ceiling (it was readied under an earlier, higher one), or `None`.
-    fn ready_refusal(&self, peer: &str, model: &str, id: &str) -> Result<Option<OpenAiExchangeDecision>> {
+    fn ready_refusal(
+        &self,
+        peer: &str,
+        model: &str,
+        id: &str,
+    ) -> Result<Option<OpenAiExchangeDecision>> {
         let Some(terms) = self.service.ledger.request_terms(id)? else {
             return Ok(None);
         };
@@ -1131,15 +1246,34 @@ impl Engine {
         }
     }
     fn pop_ready_ticket(&self, key: &(String, String)) -> Option<String> {
-        let mut ready_ids = self.ready_ids.lock().unwrap();
-        let queue = ready_ids.get_mut(key)?;
-        let id = queue.pop_front()?;
-        let empty = queue.is_empty();
-        if empty {
-            ready_ids.remove(key);
-            self.buyer_ready.lock().unwrap().remove(key);
+        loop {
+            let id = {
+                let mut ready_ids = self.ready_ids.lock().unwrap();
+                let queue = ready_ids.get_mut(key)?;
+                let id = queue.pop_front()?;
+                if queue.is_empty() {
+                    ready_ids.remove(key);
+                    self.buyer_ready.lock().unwrap().remove(key);
+                }
+                id
+            };
+            let still_open = self
+                .service
+                .ledger
+                .request_state(&id)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("approved")
+                && !self
+                    .service
+                    .ledger
+                    .is_metered_dispatched(&id)
+                    .unwrap_or(false);
+            if still_open {
+                return Some(id);
+            }
         }
-        Some(id)
     }
     fn push_ready_ticket_front(&self, key: (String, String), id: String) {
         self.ready_ids
@@ -1163,7 +1297,8 @@ impl Engine {
     ) -> Result<OpenAiExchangeDecision> {
         ensure!(self.buyer_enabled(peer).await, "seller not authorized");
         let key = (peer.to_owned(), model.to_owned());
-        let until = tokio::time::Instant::now() + deadline;
+        let start = tokio::time::Instant::now();
+        let until = start + deadline;
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -1193,8 +1328,33 @@ impl Engine {
                 }
                 return Ok(OpenAiExchangeDecision::default());
             }
-            if tokio::time::timeout_at(until, notified).await.is_err() {
-                return Ok(payment_required());
+            if self.is_buyer_unpriced(peer, model) {
+                return Ok(OpenAiExchangeDecision::default());
+            }
+            if !self.buy_peers.contains(peer)
+                && !self.known.lock().unwrap().contains(peer)
+                && self.is_free_peer_cached(peer)
+            {
+                return Ok(OpenAiExchangeDecision::default());
+            }
+            let probing_unknown =
+                !self.buy_peers.contains(peer) && !self.known.lock().unwrap().contains(peer);
+            let wait_until = if probing_unknown {
+                (start + self.free_peer_probe).min(until)
+            } else {
+                until
+            };
+            if tokio::time::timeout_at(wait_until, notified).await.is_err() {
+                if probing_unknown
+                    && !self.known.lock().unwrap().contains(peer)
+                    && start.elapsed() >= self.free_peer_probe
+                {
+                    self.free_peers.lock().unwrap().touch(peer, || ());
+                    return Ok(OpenAiExchangeDecision::default());
+                }
+                if tokio::time::Instant::now() >= until {
+                    return Ok(payment_required());
+                }
             }
         }
     }
@@ -1246,8 +1406,15 @@ impl Engine {
             });
         }
 
-        Ok(OpenAiExchangeDecision { decision: Decision::Deny, status: Some(402),
-            response_headers: vec![(self.header.clone(), json!({"channel": CHANNEL, "model": model, "pricing": pricing}).to_string())], ..Default::default() })
+        Ok(OpenAiExchangeDecision {
+            decision: Decision::Deny,
+            status: Some(402),
+            response_headers: vec![(
+                self.header.clone(),
+                json!({"channel": CHANNEL, "model": model, "pricing": pricing}).to_string(),
+            )],
+            ..Default::default()
+        })
     }
     /// Seller: name the admission just consumed by `exchange` for lifecycle
     /// observers, with the public terms it was quoted under.
