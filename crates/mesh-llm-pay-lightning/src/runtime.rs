@@ -565,8 +565,15 @@ pub(crate) fn reconcile_buyer_loop(
                 Ok(Ok(messages)) => {
                     if let Some(context) = context.as_mut() {
                         for (peer, message) in messages {
-                            if let Err(error) = send(context, &peer, &message).await {
-                                record_error(&error);
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                send(context, &peer, &message),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => record_error(&error),
+                                Err(error) => record_error(&anyhow::Error::new(error)),
                             }
                         }
                     }

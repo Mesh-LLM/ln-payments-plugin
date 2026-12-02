@@ -3631,8 +3631,26 @@ async fn periodic_buyer_reconcile_recovers_dropped_settlement_while_connected() 
     // Connect buyer to seller so `connected` tracks seller as live.
     f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
     let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    // Idle (undispatched) prepaid tickets must NOT generate periodic Recover chatter.
+    assert!(
+        f.buyer.reconcile_buyer_tick().await.unwrap().is_empty(),
+        "idle undispatched ticket must not be periodically recovered"
+    );
+
+    // Dispatch the ticket, then simulate a dropped Settlement from the seller.
+    assert_eq!(
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
     f.seller.gate(&gate("dropped-bill", "buyer")).unwrap();
-    // Seller bills the request, but the Settlement message is dropped in transit.
     let _dropped = f
         .seller
         .terminal(&terminal(
@@ -3643,15 +3661,32 @@ async fn periodic_buyer_reconcile_recovers_dropped_settlement_while_connected() 
         .unwrap()
         .unwrap();
 
+    // If a settlement for `id` is already in flight, periodic reconciliation
+    // must skip it instead of piling up duplicate waiters.
+    f.buyer
+        .settlement_inflight
+        .lock_unpoisoned()
+        .insert(id.clone());
+    assert!(f.buyer.reconcile_buyer_tick().await.unwrap().is_empty());
+    f.buyer.settlement_inflight.lock_unpoisoned().remove(&id);
+
     // Periodic buyer reconciliation asks the connected seller to recover `id`.
     let requests = f.buyer.reconcile_buyer_tick().await.unwrap();
     assert!(matches!(
         &requests[..],
         [(peer, Message::Recover { id: rec_id })] if peer == "seller" && rec_id == &id
     ));
+    // An immediate repeat tick backs off instead of spamming Recover.
+    assert!(f.buyer.reconcile_buyer_tick().await.unwrap().is_empty());
+
     let (_, recover) = requests.into_iter().next().unwrap();
     let settlement = f.seller.channel("buyer", recover).await.unwrap().remove(0);
-    let paid = f.buyer.channel("seller", settlement).await.unwrap().remove(0);
+    let paid = f
+        .buyer
+        .channel("seller", settlement)
+        .await
+        .unwrap()
+        .remove(0);
     f.seller.channel("buyer", paid).await.unwrap();
     assert_eq!(
         f.seller
@@ -3666,7 +3701,11 @@ async fn periodic_buyer_reconcile_recovers_dropped_settlement_while_connected() 
 #[tokio::test]
 async fn overlong_or_empty_admission_id_is_rejected() {
     let f = Fixture::new();
-    for bad_id in ["".to_string(), "x".repeat(super::MAX_ADMISSION_ID_BYTES + 1)] {
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    for bad_id in [
+        "".to_string(),
+        "x".repeat(super::MAX_ADMISSION_ID_BYTES + 1),
+    ] {
         let msg = Message::Admission {
             terms: AdmissionTerms {
                 id: bad_id,
@@ -3677,6 +3716,73 @@ async fn overlong_or_empty_admission_id_is_rejected() {
             },
             invoice: None,
         };
-        assert!(f.buyer.channel("seller", msg).await.is_err());
+        let err = f.buyer.channel("seller", msg).await.unwrap_err();
+        assert!(
+            err.to_string().contains("invalid admission id"),
+            "expected invalid admission id error, got: {err:#}"
+        );
     }
+    // Positive control: an admission ID of exactly MAX_ADMISSION_ID_BYTES is accepted.
+    let exact_id = "a".repeat(super::MAX_ADMISSION_ID_BYTES);
+    let ok_msg = Message::Admission {
+        terms: AdmissionTerms {
+            id: exact_id.clone(),
+            model: "model".into(),
+            pricing: price(),
+            deposit_msat: 0,
+            min_payment_msat: 1_000,
+        },
+        invoice: None,
+    };
+    let replies = f.buyer.channel("seller", ok_msg).await.unwrap();
+    assert!(matches!(&replies[..], [Message::Paid { id }] if id == &exact_id));
+}
+
+#[tokio::test]
+async fn ready_seen_eviction_cannot_resurrect_consumed_or_completed_ticket() {
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    // Dispatch the ticket so it is durably marked dispatched.
+    assert_eq!(
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    // Evict `id` from `ready_seen` by inserting more than TICKET_HISTORY_CAP other IDs.
+    {
+        let mut seen = f.buyer.ready_seen.lock_unpoisoned();
+        for i in 0..=super::TICKET_HISTORY_CAP {
+            seen.insert(&format!("evict-{i}"));
+        }
+        assert!(!seen.contains(&id));
+    }
+    // A late trailing `Ready { id }` after eviction must still be ignored
+    // without creating a phantom ready ticket.
+    assert!(
+        f.buyer
+            .channel("seller", Message::Ready { id })
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        f.buyer
+            .buyer_wait(
+                "seller",
+                "model",
+                None,
+                std::time::Duration::from_millis(10),
+            )
+            .await
+            .unwrap()
+            .status,
+        Some(402)
+    );
 }

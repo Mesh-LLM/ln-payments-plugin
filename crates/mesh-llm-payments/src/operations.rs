@@ -52,14 +52,9 @@ impl PaymentService {
     }
 
     fn approved_recoveries(&self) -> Result<ReconcileResponse> {
-        let approved = self
-            .ledger
-            .requests()?
-            .into_iter()
-            .filter(|request| request.state == "approved" && request.terms.peer != "wallet-send")
-            .map(|request| request.terms)
-            .collect();
-        Ok(ReconcileResponse { approved })
+        Ok(ReconcileResponse {
+            approved: self.ledger.approved_buyer_requests()?,
+        })
     }
 
     /// Propose and approve `terms` against policy and the daily budget.

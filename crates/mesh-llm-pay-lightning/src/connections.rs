@@ -8,13 +8,18 @@ pub(crate) struct Connections {
     pub(crate) handshake: tokio::sync::Mutex<()>,
 }
 impl Connections {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, (u64, bool)>> {
+        self.peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
     pub(crate) fn begin(&self, peer: &str) -> Option<u64> {
-        let mut peers = self.peers.lock().unwrap();
+        let mut peers = self.lock();
         let (epoch, connected) = peers.entry(peer.into()).or_default();
         (!*connected).then_some(*epoch)
     }
     pub(crate) fn complete(&self, peer: &str, epoch: u64) -> bool {
-        let mut peers = self.peers.lock().unwrap();
+        let mut peers = self.lock();
         let state = peers.entry(peer.into()).or_default();
         if state.0 != epoch {
             return false;
@@ -24,14 +29,12 @@ impl Connections {
     }
     /// A handshake this node initiated completed and the peer is still up.
     pub(crate) fn is_connected(&self, peer: &str) -> bool {
-        self.peers
-            .lock()
-            .unwrap()
+        self.lock()
             .get(peer)
             .is_some_and(|(_, connected)| *connected)
     }
     pub(crate) fn disconnect(&self, peer: &str) {
-        let mut peers = self.peers.lock().unwrap();
+        let mut peers = self.lock();
         let state = peers.entry(peer.into()).or_default();
         state.0 = state.0.wrapping_add(1);
         state.1 = false;
