@@ -36,13 +36,18 @@ impl Arrival {
 /// Bound on the one-shot lookup at the end of an arrival wait; kept below the
 /// host gate's decode-pause slack (5 s) so the gate cannot give up first.
 const FINAL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound on a single `wallet.pay` submission so a seller HOLD invoice or
+/// stalled route cannot pin a request task indefinitely; on timeout the charge
+/// stays pending and is observed later.
+const PAYMENT_SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct PaymentService {
     pub ledger: Ledger,
     directory: PathBuf,
     wallet: OnceCell<Arc<dyn WalletProvider>>,
     factory: Arc<dyn crate::provisioning::WalletFactory>,
-    pub(crate) payment_lock: Mutex<()>,
+    request_locks: std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>,
+    payment_submit_timeout: Duration,
     pub(crate) invoice_lock: Mutex<()>,
     /// Buyers that settled a metered request in this process: admitted without
     /// a deposit while they carry no expired unpaid invoice.
@@ -91,7 +96,8 @@ impl PaymentService {
             directory: directory.to_owned(),
             wallet: OnceCell::new(),
             factory,
-            payment_lock: Mutex::new(()),
+            request_locks: std::sync::Mutex::default(),
+            payment_submit_timeout: PAYMENT_SUBMIT_TIMEOUT,
             invoice_lock: Mutex::new(()),
             metered_standing: Mutex::default(),
             received_settlements: std::sync::Mutex::default(),
@@ -172,8 +178,31 @@ impl PaymentService {
         Ok(payment)
     }
 
+    pub(crate) async fn request_lock(&self, request_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self
+                .request_locks
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            locks.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = locks.get(request_id).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(Mutex::new(()));
+                locks.insert(request_id.to_owned(), Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        lock.lock_owned().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_payment_submit_timeout(&mut self, timeout: Duration) {
+        self.payment_submit_timeout = timeout;
+    }
+
     async fn start_or_observe_charge(&self, charge: &Charge) -> Result<Transaction> {
-        let _guard = self.payment_lock.lock().await;
+        let _guard = self.request_lock(&charge.request_id).await;
         let state = self
             .ledger
             .charge_state(&charge.invoice.payment_hash)?
@@ -247,9 +276,17 @@ impl PaymentService {
         wallet: &Arc<dyn WalletProvider>,
         charge: &Charge,
     ) -> Result<Transaction, PayError> {
-        let payment = wallet
-            .pay(&charge.invoice, charge.amount_msat, charge.max_total_msat)
-            .await?;
+        let payment = tokio::time::timeout(
+            self.payment_submit_timeout,
+            wallet.pay(&charge.invoice, charge.amount_msat, charge.max_total_msat),
+        )
+        .await
+        .map_err(|_| {
+            PayError::Uncertain(anyhow::anyhow!(
+                "wallet payment submission timed out after {:?}",
+                self.payment_submit_timeout
+            ))
+        })??;
         validate_payment_update(&payment, &charge.invoice.payment_hash, false)
             .map_err(PayError::Uncertain)?;
         Ok(payment)

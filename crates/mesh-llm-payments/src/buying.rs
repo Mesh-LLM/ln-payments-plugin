@@ -139,7 +139,7 @@ impl PaymentService {
     /// Close a metered request on the seller's authoritative Complete: a
     /// deposit that was never submitted is retired, then the request finishes.
     pub async fn finish_metered(&self, id: &str) -> Result<()> {
-        let _guard = self.payment_lock.lock().await;
+        let _guard = self.request_lock(id).await;
         if self.admission(id)?.is_some() {
             self.ledger.retire_unsubmitted_metered_deposit(id)?;
         }
@@ -156,7 +156,7 @@ impl PaymentService {
     /// Observe wallet facts without resubmitting. Expiry alone is not failure:
     /// only a successful lookup proving no wallet record can retire a charge.
     pub(crate) async fn observe_metered_charge(&self, charge: &Charge) -> Result<()> {
-        let _guard = self.payment_lock.lock().await;
+        let _guard = self.request_lock(&charge.request_id).await;
         if self
             .ledger
             .charge_state(&charge.invoice.payment_hash)?
@@ -218,7 +218,7 @@ impl PaymentService {
     /// Pin the receiving wallet to the first invoice's payee, so a final
     /// invoice cannot redirect the remainder to another wallet.
     async fn pin_payee(&self, id: &str, payee: &str) -> Result<()> {
-        let _guard = self.payment_lock.lock().await;
+        let _guard = self.request_lock(id).await;
         let key = payee_key(id);
         match self.ledger.get_setting(&key)? {
             Some(existing) => ensure!(existing == payee, "receiving wallet changed"),

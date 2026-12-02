@@ -1007,3 +1007,102 @@ async fn replayed_admission_or_settlement_never_resubmits_uncertain_metered_char
     assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn stalled_hold_invoice_does_not_block_other_sellers_and_times_out() -> Result<()> {
+    struct HoldWallet {
+        stalled_hash: String,
+        entered: tokio::sync::Notify,
+        inner: Arc<MockWallet>,
+    }
+    #[async_trait::async_trait]
+    impl WalletProvider for HoldWallet {
+        async fn balance(&self) -> Result<crate::wallet::Balance> {
+            self.inner.balance().await
+        }
+        async fn create_invoice(
+            &self,
+            amount_msat: Option<u64>,
+            expiry_secs: u32,
+        ) -> Result<Invoice> {
+            self.inner.create_invoice(amount_msat, expiry_secs).await
+        }
+        async fn pay(
+            &self,
+            invoice: &Invoice,
+            amount_msat: u64,
+            max_total_msat: u64,
+        ) -> Result<Transaction, PayError> {
+            if invoice.payment_hash == self.stalled_hash {
+                self.entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            self.inner.pay(invoice, amount_msat, max_total_msat).await
+        }
+        async fn lookup(&self, payment_hash: &str) -> Result<Option<Transaction>> {
+            self.inner.lookup(payment_hash).await
+        }
+        async fn wait_for_payment(&self, payment_hash: &str) -> Result<Transaction> {
+            self.inner.wait_for_payment(payment_hash).await
+        }
+        async fn transactions(&self, limit: usize) -> Result<Vec<Transaction>> {
+            self.inner.transactions(limit).await
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let hold_invoice = invoice(95, 1000);
+    let honest_invoice = invoice(96, 1000);
+    let wallet = Arc::new(HoldWallet {
+        stalled_hash: hold_invoice.payment_hash.clone(),
+        entered: tokio::sync::Notify::new(),
+        inner: Arc::new(MockWallet::default()),
+    });
+    let mut service = PaymentService::with_provider(dir.path(), wallet.clone())?;
+    service.set_payment_submit_timeout(std::time::Duration::from_millis(200));
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(100_000),
+        ..Default::default()
+    })?;
+    for id in ["hold-seller", "honest-seller"] {
+        service
+            .accept_admission(AcceptAdmissionRequest {
+                billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+                terms: local(id, 50_000),
+                admission: admission(id, 1000),
+            })
+            .await?;
+    }
+    let service = Arc::new(service);
+    let hold_service = service.clone();
+    let hold_task = tokio::spawn(async move {
+        hold_service
+            .pay_deposit(PayDepositRequest {
+                request_id: "hold-seller".into(),
+                invoice: hold_invoice,
+            })
+            .await
+    });
+    wallet.entered.notified().await;
+
+    // While `hold-seller` is stalled inside `wallet.pay`, `honest-seller` must
+    // pay immediately without waiting for the HOLD timeout.
+    let honest = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        service.pay_deposit(PayDepositRequest {
+            request_id: "honest-seller".into(),
+            invoice: honest_invoice,
+        }),
+    )
+    .await
+    .expect("honest payment was blocked by stalled HOLD invoice")?;
+    assert_eq!(honest.status, PaymentStatus::Succeeded);
+
+    // The stalled HOLD invoice times out cleanly and stays pending for later
+    // observation instead of hanging forever.
+    assert!(hold_task.await?.is_err());
+    assert_eq!(service.ledger.pending_charges()?.len(), 1);
+    assert_eq!(service.ledger.pending_charges()?[0].request_id, "hold-seller");
+    Ok(())
+}
