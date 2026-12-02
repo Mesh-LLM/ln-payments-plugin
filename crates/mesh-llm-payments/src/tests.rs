@@ -241,6 +241,7 @@ async fn lost_payment_response_recovers_after_restart_without_double_spend() {
             .set_policy(&Policy {
                 mode: ApprovalMode::Automatic,
                 daily_budget_msat: Some(100_000),
+                ..Default::default()
             })
             .unwrap();
         service.ledger.propose(&request).unwrap();
@@ -267,6 +268,7 @@ async fn a_fee_above_the_headroom_still_counts_against_the_daily_budget() {
         .set_policy(&Policy {
             mode: ApprovalMode::Automatic,
             daily_budget_msat: Some(10_000),
+            ..Default::default()
         })
         .unwrap();
     service.ledger.propose(&terms("one", 1000)).unwrap();
@@ -296,6 +298,7 @@ async fn a_fresh_charge_pays_without_a_lookup() {
         .set_policy(&Policy {
             mode: ApprovalMode::Automatic,
             daily_budget_msat: Some(1000),
+            ..Default::default()
         })
         .unwrap();
     service
@@ -320,6 +323,7 @@ async fn output_payment_uses_the_original_authorization_and_actual_fees() {
         .set_policy(&Policy {
             mode: ApprovalMode::Automatic,
             daily_budget_msat: Some(1000),
+            ..Default::default()
         })
         .unwrap();
     service
@@ -350,6 +354,7 @@ fn duplicate_segments_and_hashes_cannot_change_the_debit() {
         .set_policy(&Policy {
             mode: ApprovalMode::Automatic,
             daily_budget_msat: Some(100_000),
+            ..Default::default()
         })
         .unwrap();
     ledger.propose(&terms("one", 1000)).unwrap();
@@ -415,6 +420,7 @@ async fn one_policy_command_enables_paid_use_and_free_only_stops_new_work() -> R
             value: Some(Policy {
                 mode: ApprovalMode::Automatic,
                 daily_budget_msat: Some(1000),
+                ..Default::default()
             }),
         })
         .await?;
@@ -617,10 +623,12 @@ fn configured_policy_seeds_once_and_a_runtime_policy_survives_restart() {
     let configured = Policy {
         mode: ApprovalMode::FreeOnly,
         daily_budget_msat: None,
+        ..Default::default()
     };
     let runtime = Policy {
         mode: ApprovalMode::Automatic,
         daily_budget_msat: Some(20_000),
+        ..Default::default()
     };
     {
         let ledger = Ledger::open(dir.path()).unwrap();
@@ -642,6 +650,7 @@ fn an_invalid_configured_policy_is_refused_without_storing_it() {
     let invalid = Policy {
         mode: ApprovalMode::Automatic,
         daily_budget_msat: None,
+        ..Default::default()
     };
     assert!(ledger.seed_policy(&invalid).is_err());
     assert!(ledger.seed_policy(&Policy::default()).unwrap());
@@ -658,6 +667,7 @@ fn a_restart_keeps_the_runtime_policy_and_its_remaining_daily_budget() {
             .set_policy(&Policy {
                 mode: ApprovalMode::Automatic,
                 daily_budget_msat: Some(20_000),
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(ledger.available_budget(now).unwrap(), 20_000);
