@@ -108,6 +108,13 @@ impl Tickets {
             |r| r.get(0),
         )?)
     }
+    pub fn has_ready(&self, peer: &str, model: &str) -> Result<bool> {
+        Ok(self.0.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM tickets WHERE peer=?1 AND model=?2 AND ready=1 AND exchange IS NULL)",
+            params![peer, model],
+            |r| r.get(0),
+        )?)
+    }
 }
 
 #[cfg(test)]

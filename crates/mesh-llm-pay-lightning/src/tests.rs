@@ -3407,3 +3407,61 @@ async fn duplicate_inflight_paid_and_recover_floods_do_not_multiply_wallet_calls
     assert!(second.is_empty());
     assert!(started.elapsed() < std::time::Duration::from_millis(50));
 }
+
+#[tokio::test]
+async fn gate_wait_bounds_parked_waiters_and_rejects_blocked_peer_without_ticket() {
+    let f = Fixture::new();
+    f.seller
+        .channel(
+            "flooder",
+            Message::Hello {
+                version: 1,
+                models: vec!["model".into()],
+            },
+        )
+        .await
+        .unwrap();
+    // Fill all per-peer gate_wait slots with long-lived waiters.
+    let mut parked = Vec::new();
+    for i in 0..super::MAX_GATE_WAITERS_PER_PEER {
+        let seller = f.seller.clone();
+        parked.push(tokio::spawn(async move {
+            seller
+                .gate_wait(
+                    &gate(&format!("park-{i}"), "flooder"),
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+        }));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    // The next request beyond the per-peer cap must return 402 immediately.
+    let started = std::time::Instant::now();
+    let overflow = f
+        .seller
+        .gate_wait(
+            &gate("park-overflow", "flooder"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overflow.status, Some(402));
+    assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    for task in parked {
+        task.abort();
+    }
+
+    // Disconnecting clears `known` so further unpaid requests don't park either.
+    f.seller.peer_down("flooder");
+    let started = std::time::Instant::now();
+    let after_down = f
+        .seller
+        .gate_wait(
+            &gate("after-down", "flooder"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_down.status, Some(402));
+    assert!(started.elapsed() < std::time::Duration::from_millis(100));
+}

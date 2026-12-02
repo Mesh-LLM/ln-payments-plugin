@@ -177,6 +177,36 @@ const MAX_DEPOSIT_FAILED_PER_WINDOW: usize = 10;
 const DEPOSIT_FAILED_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 /// Minimum interval between wallet-refreshing `Recover` calls for the same request ID.
 const RECOVER_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum parked HTTP admission gate waiters per peer and globally.
+const MAX_GATE_WAITERS_PER_PEER: usize = 4;
+const MAX_GATE_WAITERS_TOTAL: usize = 64;
+
+#[derive(Default)]
+struct GateWaiters {
+    total: usize,
+    per_peer: std::collections::HashMap<String, usize>,
+}
+
+struct GateWaiterGuard<'a> {
+    waiters: &'a std::sync::Mutex<GateWaiters>,
+    peer: String,
+}
+
+impl Drop for GateWaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut waiters = self
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiters.total = waiters.total.saturating_sub(1);
+        if let Some(count) = waiters.per_peer.get_mut(&self.peer) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                waiters.per_peer.remove(&self.peer);
+            }
+        }
+    }
+}
 
 struct PaidInflightGuard<'a> {
     set: &'a std::sync::Mutex<BTreeSet<String>>,
@@ -207,6 +237,8 @@ pub struct Engine {
     /// Seller: last wallet-refreshing `Recover` timestamp per request ID so
     /// repeated `Recover` messages cannot flood wallet lookups.
     recover_last: std::sync::Mutex<Recent<std::time::Instant>>,
+    /// Seller: active parked `gate_wait` requests, bounded per peer and globally.
+    gate_waiters: std::sync::Mutex<GateWaiters>,
     connected: connections::Connections,
     vouched: std::sync::Mutex<BTreeSet<String>>,
     ready_seen: std::sync::Mutex<BTreeSet<String>>,
@@ -267,6 +299,7 @@ impl Engine {
             deposit_failed_times: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             paid_inflight: Default::default(),
             recover_last: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            gate_waiters: Default::default(),
             connected: Default::default(),
             vouched: Default::default(),
             ready_seen: Default::default(),
@@ -1074,6 +1107,7 @@ impl Engine {
                 seen.remove(&id);
             }
         }
+        self.known.lock().unwrap().remove(peer);
         self.connected.disconnect(peer);
         // A later connection quotes again; until then requests reach `peer_up`.
         self.refused
@@ -1523,22 +1557,57 @@ impl Engine {
             }
         }
     }
+    fn try_enter_gate_wait(&self, peer: &str) -> Option<GateWaiterGuard<'_>> {
+        let mut waiters = self
+            .gate_waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let peer_count = waiters.per_peer.get(peer).copied().unwrap_or(0);
+        if waiters.total >= MAX_GATE_WAITERS_TOTAL || peer_count >= MAX_GATE_WAITERS_PER_PEER {
+            return None;
+        }
+        waiters.total += 1;
+        *waiters.per_peer.entry(peer.to_owned()).or_insert(0) += 1;
+        Some(GateWaiterGuard {
+            waiters: &self.gate_waiters,
+            peer: peer.to_owned(),
+        })
+    }
     pub async fn gate_wait(
         &self,
         event: &Value,
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
         let until = tokio::time::Instant::now() + deadline;
+        let mut _waiter_guard = None;
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let decision = self.gate(event)?;
-            let peer = event["requested_by_node_id"].as_str();
-            if decision.status != Some(402)
-                || !peer.is_some_and(|peer| self.known.lock().unwrap().contains(peer))
+            if decision.status != Some(402) {
+                return Ok(decision);
+            }
+            let Some(peer) = event["requested_by_node_id"].as_str() else {
+                return Ok(decision);
+            };
+            if !self.known.lock().unwrap().contains(peer) {
+                return Ok(decision);
+            }
+            // Don't park a strike-blocked peer for 28 s unless it already has a
+            // ready ticket waiting for an unpaid final to settle.
+            let model = event["model"].as_str().unwrap_or_default();
+            if self.service.ledger.metered_unpaid_finals(peer)?
+                >= mesh_llm_payments::ledger::metered::STRIKE_LIMIT
+                && !self.tickets.has_ready(peer, model)?
             {
                 return Ok(decision);
+            }
+            if _waiter_guard.is_none() {
+                let Some(guard) = self.try_enter_gate_wait(peer) else {
+                    return Ok(decision);
+                };
+                _waiter_guard = Some(guard);
             }
             if tokio::time::timeout_at(until, notified).await.is_err() {
                 return Ok(decision);
