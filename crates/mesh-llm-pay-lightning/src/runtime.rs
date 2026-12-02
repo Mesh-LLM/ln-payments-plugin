@@ -163,10 +163,8 @@ fn open_service(
 fn policy_notice(stored: &Policy, configured: &Policy) -> Option<String> {
     (stored != configured).then(|| {
         format!(
-            "keeping the stored spending policy (mode {:?}, daily budget {:?} msat); the config \
-             policy (mode {:?}, daily budget {:?} msat) is only the first-run default. Change it \
-             with the `policy` control command.",
-            stored.mode, stored.daily_budget_msat, configured.mode, configured.daily_budget_msat
+            "keeping the stored spending policy ({stored:?}); the config policy ({configured:?}) \
+             is only the first-run default. Change it with the `policy` control command."
         )
     })
 }
