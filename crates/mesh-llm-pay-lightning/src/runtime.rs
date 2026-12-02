@@ -22,8 +22,29 @@ pub(crate) fn manifest(header: &str) -> mesh_llm_plugin::proto::PluginManifest {
     hook.headers = vec![header.into()];
     hook.deadline_ms = 30_000;
     use mesh_llm_plugin::{
-        config_boolean, config_path, config_schema, config_setting, config_string,
+        config_boolean, config_integer, config_path, config_schema, config_setting, config_string,
     };
+    // The rate ceiling `automatic` mode pays is one setting, the stored
+    // policy, changed with the `policy` command so that a restart never
+    // changes it. The config screen shows the shipped default, read-only.
+    let ceiling = |name: &str, default: Option<u64>| {
+        let setting = config_setting(name, config_integer())
+            .control_availability(
+                false,
+                mesh_llm_plugin::proto::PluginConfigControlAvailabilitySource::Static,
+            )
+            .control_availability_note(
+                "The default rate ceiling. The ceiling in effect is part of the spending policy: set it with the `policy` command.",
+            )
+            .control_write_policy(
+                mesh_llm_plugin::proto::PluginConfigDisabledWritePolicy::OmitWhenDisabled,
+            );
+        match default {
+            Some(value) => setting.default_value(&value),
+            None => setting,
+        }
+    };
+    let default_ceiling = mesh_llm_payments_types::control::DEFAULT_RATE_CEILING;
     plugin_manifest()
         .item(
             config_schema("pay-lightning")
@@ -32,7 +53,15 @@ pub(crate) fn manifest(header: &str) -> mesh_llm_plugin::proto::PluginManifest {
                 .setting(
                     config_setting("allow_wallet_provisioning", config_boolean())
                         .default_value(&true),
-                ),
+                )
+                .setting(ceiling(
+                    "max_input_msat_per_million",
+                    default_ceiling.map(|(input, _)| input),
+                ))
+                .setting(ceiling(
+                    "max_output_msat_per_million",
+                    default_ceiling.map(|(_, output)| output),
+                )),
         )
         .item(hook)
         .item(mesh_channel(CHANNEL))
@@ -406,6 +435,13 @@ async fn run_with_setup(
                     if let Some(decision) = engine.buyer_refusal(peer, model).await {
                         return Ok(decision);
                     }
+                    // Rates already refused above the ceiling: answer at once,
+                    // before any quote or deposit.
+                    if let Some(decision) = engine.rate_refusal(peer, model).map_err(|error| {
+                        mesh_llm_plugin::PluginError::internal(error.to_string())
+                    })? {
+                        return Ok(decision);
+                    }
                     let result = buyer_dispatch(&engine, peer, &event, &mut context).await;
                     return result.map_err(|error| {
                         mesh_llm_plugin::PluginError::internal(error.to_string())
@@ -610,8 +646,28 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![CONTROL_OPERATION]
         );
+        // The ceiling settings only display the default: the stored policy is
+        // the one source, so no setting can be ignored after a restart.
+        let settings = &manifest.config_schema.as_ref().unwrap().settings;
+        for name in ["max_input_msat_per_million", "max_output_msat_per_million"] {
+            let setting = settings
+                .iter()
+                .find(|setting| setting.key == name)
+                .unwrap_or_else(|| panic!("{name} shown"));
+            let availability = setting
+                .control_behavior
+                .as_ref()
+                .and_then(|behavior| behavior.availability.as_ref())
+                .unwrap_or_else(|| panic!("{name} carries an availability"));
+            assert!(!availability.enabled, "{name} is display-only");
+        }
         let hook = manifest.openai_exchange_hook.unwrap();
         assert!(hook.required && hook.admission && hook.metadata);
+        // The buyer's refusal terms travel in this one granted header.
+        assert_eq!(
+            hook.headers,
+            vec!["x-plugin-7061792d6c696768746e696e67-pay-terms"]
+        );
         assert!(!hook.request_body && !hook.response_body && !hook.delegate_signing_key);
         assert_eq!(
             hook.phases,
@@ -653,6 +709,7 @@ mod tests {
         let runtime = Policy {
             mode: mesh_llm_payments_types::control::ApprovalMode::Automatic,
             daily_budget_msat: Some(20_000),
+            ..Default::default()
         };
         let first = open_service(Arc::new(NeverOpened), &config(dir.path())).unwrap();
         assert_eq!(first.ledger.policy().unwrap(), Policy::default());
