@@ -829,3 +829,41 @@ async fn buyer_reconnect_does_not_lookup_unpaid_seller_deposits() -> Result<()> 
     assert_eq!(service.ledger.unpaid_metered_invoices()?.len(), 16);
     Ok(())
 }
+
+#[tokio::test]
+async fn unpaid_metered_invoices_excludes_forgiven_and_retires_expired_deposits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let wallet = Arc::new(MockWallet::default());
+    let service = open(dir.path(), wallet.clone());
+    // 1. Forgiven final invoice must not be returned by `unpaid_metered_invoices`.
+    let dep = deposit_invoice(&service.serve_admit(admit("forgiven-req", "peer-a")).await?);
+    received(&wallet, &dep);
+    service.serve_deposit_confirmed("forgiven-req").await?;
+    let bill = service.serve_settle(settle("forgiven-req", 200, 100)).await?;
+    assert!(bill.invoice.is_some());
+    assert_eq!(service.ledger.unpaid_metered_invoices()?.len(), 1);
+    service.ledger.unblock_peer("peer-a")?;
+    assert!(service.ledger.unpaid_metered_invoices()?.is_empty());
+
+    // 2. Expired unpaid deposit is retired once post-expiry lookup sees no payment.
+    let mut expired_receipt = crate::ledger::metered_invoices::MeteredInvoice {
+        request_id: "expired-dep".into(),
+        peer: "peer-b".into(),
+        kind: crate::ledger::metered_invoices::MeteredInvoiceKind::Deposit,
+        invoice: crate::tests::invoice(77, 1000),
+        paid: false,
+    };
+    service
+        .serve_admit(admit("expired-dep", "peer-b"))
+        .await?;
+    let stored = service
+        .ledger
+        .metered_invoice("expired-dep", crate::ledger::metered_invoices::MeteredInvoiceKind::Deposit)?
+        .unwrap();
+    expired_receipt.invoice = stored.invoice.clone();
+    expired_receipt.invoice.expires_at_ms = crate::now_ms().saturating_sub(1);
+    assert_eq!(service.ledger.unpaid_metered_invoices()?.len(), 1);
+    assert!(service.refresh_invoice(&expired_receipt).await?.is_none());
+    assert!(service.ledger.unpaid_metered_invoices()?.is_empty());
+    Ok(())
+}

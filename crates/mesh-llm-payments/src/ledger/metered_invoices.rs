@@ -164,11 +164,40 @@ impl Ledger {
 
     /// Issued invoices not yet recorded paid or forgiven.
     pub fn unpaid_metered_invoices(&self) -> Result<Vec<MeteredInvoice>> {
-        Ok(self
-            .metered_invoices(None)?
-            .into_iter()
-            .filter(|receipt| !receipt.paid)
-            .collect())
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT request_id,peer,kind,invoice FROM metered_invoices WHERE state='unpaid' ORDER BY kind",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (request_id, peer, kind, invoice) = row?;
+            Ok(MeteredInvoice {
+                request_id,
+                peer,
+                kind: MeteredInvoiceKind::parse(&kind)?,
+                invoice: Invoice::parse(&invoice)?,
+                paid: false,
+            })
+        })
+        .collect()
+    }
+
+    /// Retire an unpaid deposit invoice after expiry once wallet lookup
+    /// confirmed no payment arrived, so periodic sweeps stop polling it.
+    /// Final invoices are never retired here because they represent buyer debt.
+    pub fn retire_expired_metered_deposit(&self, hash: &str) -> Result<bool> {
+        let changed = self.lock()?.execute(
+            "UPDATE metered_invoices SET state='forgiven' WHERE hash=?1 AND kind='deposit' AND state='unpaid'",
+            [hash],
+        )?;
+        Ok(changed == 1)
     }
 
     /// Record an invoice paid. Applies to unpaid and forgiven invoices alike:
