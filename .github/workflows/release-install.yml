@@ -5,7 +5,7 @@ name: Release install
 # It checks outside state that no PR changes, through api.github.com calls that
 # mesh-llm's plugin-manager makes without a token; shared runner IPs exhaust that anonymous
 # limit (403), so it runs nightly and after each release instead of on PRs.
-# A failure on the schedule or after a release opens (or comments on) a `ci-red` issue.
+# A failure shows as a failed Actions run; nothing opens or comments on issues.
 on:
   schedule:
     - cron: '17 9 * * *'
@@ -58,23 +58,3 @@ jobs:
           archives=("$PWD"/rel/pay-lightning-v*.tar.gz)
           test -f "${archives[0]}"
           PAY_LIGHTNING_ARCHIVE="${archives[0]}" cargo test -p mesh-llm-pay-lightning --all-features --test plugin_install -- --exact packaged_archive_installs --nocapture
-
-  report:
-    needs: install
-    if: failure() && github.event_name != 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      issues: write
-    steps:
-      - name: open or update the ci-red issue
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          gh label create ci-red --color B60205 --description 'A post-merge or nightly check failed' 2>/dev/null || true
-          title='ci-red: Release install failed'
-          n=$(gh issue list --state open --label ci-red --search "\"$title\" in:title" --json number --jq '.[0].number')
-          body="Release install failed on \`${GITHUB_EVENT_NAME}\` at ${GITHUB_SHA}: $RUN_URL"
-          if [ -n "$n" ]; then gh issue comment "$n" --body "$body"; else gh issue create --title "$title" --label ci-red --body "$body"; fi
