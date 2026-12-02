@@ -76,10 +76,21 @@ impl<V> Recent<V> {
     fn get(&self, key: &str) -> Option<&V> {
         self.map.get(key)
     }
+    fn contains(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
     fn remove(&mut self, key: &str) {
         if self.map.remove(key).is_some() {
             self.order.retain(|k| k != key);
         }
+    }
+}
+
+impl Recent<()> {
+    fn insert(&mut self, key: &str) -> bool {
+        let existed = self.contains(key);
+        self.touch(key, || ());
+        !existed
     }
 }
 
@@ -90,6 +101,10 @@ const WANTED_PEERS: usize = 1024;
 const WANTED_MODELS: usize = 64;
 /// Longest model name a peer's `Hello` may carry; longer names are dropped.
 const MODEL_NAME_BYTES: usize = 256;
+/// Longest admission ID accepted from a seller.
+const MAX_ADMISSION_ID_BYTES: usize = 128;
+/// Bound on remembered ticket IDs in `vouched` and `ready_seen`.
+const TICKET_HISTORY_CAP: usize = 4096;
 
 /// How long the provider waits for the wallet's record of a settled final
 /// invoice before emitting its settlement event without the wallet's numbers.
@@ -272,7 +287,7 @@ type InflightExchanges = std::collections::HashMap<
 >;
 
 pub struct Engine {
-    known: std::sync::Mutex<BTreeSet<String>>,
+    known: std::sync::Mutex<Recent<()>>,
     /// Per-peer quote lock so one strike-blocked peer never stalls honest buyers.
     quote_locks: std::sync::Mutex<
         std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
@@ -298,8 +313,8 @@ pub struct Engine {
     /// `terminal`, mapping `peer -> exchange -> (admission_id, started_at)`.
     inflight_exchanges: std::sync::Mutex<InflightExchanges>,
     connected: connections::Connections,
-    vouched: std::sync::Mutex<BTreeSet<String>>,
-    ready_seen: std::sync::Mutex<BTreeSet<String>>,
+    vouched: std::sync::Mutex<Recent<()>>,
+    ready_seen: std::sync::Mutex<Recent<()>>,
     /// Sellers whose last deposit failed; the next selected request quotes again.
     requote: std::sync::Mutex<BTreeSet<String>>,
     /// Seller: the models each buyer named in its Hello. A buyer that named
@@ -352,7 +367,7 @@ impl Engine {
         directory: &std::path::Path,
     ) -> Result<Self> {
         Ok(Self {
-            known: Default::default(),
+            known: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             quote_locks: Default::default(),
             deposit_failed_times: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             paid_inflight: Default::default(),
@@ -362,8 +377,8 @@ impl Engine {
             gate_waiters: Default::default(),
             inflight_exchanges: Default::default(),
             connected: Default::default(),
-            vouched: Default::default(),
-            ready_seen: Default::default(),
+            vouched: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
+            ready_seen: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
             requote: Default::default(),
             wanted: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             asked: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
@@ -518,7 +533,7 @@ impl Engine {
     }
 
     pub async fn channel(&self, peer: &str, message: Message) -> Result<Vec<Message>> {
-        self.known.lock().unwrap().insert(peer.into());
+        self.known.lock().unwrap().insert(peer);
         self.free_peers.lock().unwrap().remove(peer);
         match message {
             Message::Hello { version, models } => self.receive_hello(peer, version, models),
@@ -862,6 +877,10 @@ impl Engine {
             self.buy_peers.contains(peer) || self.connected.is_connected(peer),
             "seller not authorized"
         );
+        ensure!(
+            !terms.id.is_empty() && terms.id.len() <= MAX_ADMISSION_ID_BYTES,
+            "invalid admission id length"
+        );
         // The seller may quote a model this node never asked it for (a Quote
         // that overtook its Hello, or an older seller). Pay only for the
         // models asked; with none asked, an unsolicited admission is not paid.
@@ -994,13 +1013,14 @@ impl Engine {
         ensure!(terms.peer == peer, "ready from wrong seller");
         // Older sellers still emit `Ready` in response to a post-settlement
         // `Paid`. Ignore closed or already-dispatched tickets silently so
-        // mixed-version peers do not log errors or create phantom tickets.
+        // mixed-version peers do not log errors or create phantom tickets, even
+        // if `ready_seen` has evicted the ID.
         if self.service.ledger.request_state(&id)?.as_deref() != Some("approved")
             || self.service.ledger.is_metered_dispatched(&id)?
         {
             return Ok(vec![]);
         }
-        if self.ready_seen.lock().unwrap().insert(id.clone()) {
+        if self.ready_seen.lock().unwrap().insert(&id) {
             let key = (peer.to_owned(), terms.model);
             let mut ready_ids = self.ready_ids.lock().unwrap();
             let queue = ready_ids.entry(key.clone()).or_default();
@@ -1429,7 +1449,7 @@ impl Engine {
             .request_terms(id)?
             .context("unknown ready ticket")?;
         ensure!(terms.peer == peer, "ready from wrong seller");
-        Ok(self.vouched.lock().unwrap().insert(id.into()))
+        Ok(self.vouched.lock().unwrap().insert(id))
     }
     /// Buyer: the decision for a selected backend this node may not buy from
     /// right now, or `None` when it may and should dispatch. A ready ticket

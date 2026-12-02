@@ -3662,3 +3662,21 @@ async fn periodic_buyer_reconcile_recovers_dropped_settlement_while_connected() 
         0
     );
 }
+
+#[tokio::test]
+async fn overlong_or_empty_admission_id_is_rejected() {
+    let f = Fixture::new();
+    for bad_id in ["".to_string(), "x".repeat(super::MAX_ADMISSION_ID_BYTES + 1)] {
+        let msg = Message::Admission {
+            terms: AdmissionTerms {
+                id: bad_id,
+                model: "model".into(),
+                pricing: price(),
+                deposit_msat: 0,
+                min_payment_msat: 1_000,
+            },
+            invoice: None,
+        };
+        assert!(f.buyer.channel("seller", msg).await.is_err());
+    }
+}

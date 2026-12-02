@@ -413,25 +413,71 @@ struct ProviderDeposit {
     settled: SettledReceived,
 }
 
+struct BoundedMap<V> {
+    map: HashMap<String, V>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl<V> Default for BoundedMap<V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl<V> BoundedMap<V> {
+    fn insert(&mut self, key: &str, value: V) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        } else if self.map.len() >= OPEN_LIMIT
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.map.insert(key.into(), value);
+        self.order.push_back(key.into());
+    }
+
+    fn get(&self, key: &str) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn remove(&mut self, key: &str) -> Option<V> {
+        let removed = self.map.remove(key);
+        if removed.is_some() {
+            self.order.retain(|k| k != key);
+        }
+        removed
+    }
+}
+
 /// The node's lifecycle publisher and the evidence held until an admission
 /// is bound to an exchange. Nothing is queued before the plugin initializes.
 #[derive(Default)]
 pub struct Lifecycle {
     sender: OnceLock<mpsc::Sender<Event>>,
-    payer: Mutex<HashMap<String, PayerAdmission>>,
-    provider: Mutex<HashMap<String, ProviderDeposit>>,
+    payer: Mutex<BoundedMap<PayerAdmission>>,
+    provider: Mutex<BoundedMap<ProviderDeposit>>,
     /// Admission ID to its observed exchange, until its final settlement.
-    open: Mutex<HashMap<String, Exchange>>,
+    open: Mutex<BoundedMap<Exchange>>,
     /// Events dropped because the queue was full or closed.
     dropped: Arc<AtomicU64>,
 }
 
-fn bounded_insert<V>(map: &Mutex<HashMap<String, V>>, key: &str, value: V) {
-    let mut map = map.lock().unwrap();
-    if map.len() >= OPEN_LIMIT && !map.contains_key(key) {
-        map.clear();
-    }
-    map.insert(key.into(), value);
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn bounded_insert<V>(map: &Mutex<BoundedMap<V>>, key: &str, value: V) {
+    lock_unpoisoned(map).insert(key, value);
 }
 
 impl Lifecycle {
@@ -534,7 +580,7 @@ impl Lifecycle {
     /// Payer: admission `id` is spent on `exchange_id`, the buyer's own
     /// OpenAI exchange. Emits what was observed before the exchange existed.
     pub fn payer_dispatched(&self, id: &str, exchange_id: &str) {
-        let Some(admission) = self.payer.lock().unwrap().remove(id) else {
+        let Some(admission) = lock_unpoisoned(&self.payer).remove(id) else {
             return;
         };
         let Some(exchange) = Exchange::new(Role::Payer, exchange_id, &admission.terms) else {
@@ -557,7 +603,7 @@ impl Lifecycle {
         payment: Option<&Transaction>,
         bill_msat: u64,
     ) {
-        let Some(exchange) = self.open.lock().unwrap().remove(id) else {
+        let Some(exchange) = lock_unpoisoned(&self.open).remove(id) else {
             return;
         };
         self.emit([
@@ -584,7 +630,7 @@ impl Lifecycle {
         let Some(exchange) = Exchange::new(Role::Provider, exchange_id, terms) else {
             return;
         };
-        if let Some(deposit) = self.provider.lock().unwrap().remove(id) {
+        if let Some(deposit) = lock_unpoisoned(&self.provider).remove(id) {
             self.emit([
                 exchange.invoice(0, &deposit.invoice),
                 exchange.received(0, &deposit.invoice, &deposit.settled),
@@ -596,7 +642,7 @@ impl Lifecycle {
     /// Provider: the backend's usage was billed; `invoice` is any final owed.
     /// Without a final invoice nothing more is observed for `id`.
     pub fn provider_billed(&self, id: &str, completion_tokens: u64, invoice: Option<&Invoice>) {
-        let mut open = self.open.lock().unwrap();
+        let mut open = lock_unpoisoned(&self.open);
         let Some(exchange) = open.get(id).cloned() else {
             return;
         };
@@ -612,13 +658,13 @@ impl Lifecycle {
 
     /// Provider: whether the final settlement for `id` is still to be observed.
     pub fn provider_final_open(&self, id: &str) -> bool {
-        self.open.lock().unwrap().contains_key(id)
+        lock_unpoisoned(&self.open).contains_key(id)
     }
 
     /// Provider: the final invoice for `id` was received; `settled` is what
     /// the receiving wallet reported for it, empty when it said nothing.
     pub fn provider_final_received(&self, id: &str, invoice: &Invoice, settled: SettledReceived) {
-        let Some(exchange) = self.open.lock().unwrap().remove(id) else {
+        let Some(exchange) = lock_unpoisoned(&self.open).remove(id) else {
             return;
         };
         self.emit([exchange.received(1, invoice, &settled)]);
@@ -626,9 +672,9 @@ impl Lifecycle {
 
     /// Either side: `id` closed without usage; nothing more is observed.
     pub fn abandoned(&self, id: &str) {
-        self.open.lock().unwrap().remove(id);
-        self.payer.lock().unwrap().remove(id);
-        self.provider.lock().unwrap().remove(id);
+        lock_unpoisoned(&self.open).remove(id);
+        lock_unpoisoned(&self.payer).remove(id);
+        lock_unpoisoned(&self.provider).remove(id);
     }
 
     #[cfg(test)]
