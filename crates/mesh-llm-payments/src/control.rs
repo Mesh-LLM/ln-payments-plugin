@@ -39,9 +39,15 @@ impl PaymentService {
                 if let Some(amount_msat) = amount_msat {
                     ensure!(amount_msat > 0, "amount must be greater than zero");
                 }
+                let wallet = self.wallet().await?;
+                if amount_msat.is_none() {
+                    ensure!(
+                        wallet.features().amountless_invoices,
+                        "wallet does not support amountless invoices; pass an explicit amount_msat"
+                    );
+                }
                 Ok(serde_json::to_value(
-                    self.wallet()
-                        .await?
+                    wallet
                         .create_invoice(amount_msat, crate::lifetimes::FUNDING_INVOICE_EXPIRY_SECS)
                         .await?,
                 )?)

@@ -62,7 +62,7 @@ async fn open_handle(
     binding: &str,
     directory: &Path,
     allow_provisioning: bool,
-) -> Result<String> {
+) -> Result<(String, WalletFeatures)> {
     let pinned = WalletPin::load(directory)?;
     ensure!(
         pinned.is_some() || allow_provisioning,
@@ -112,7 +112,7 @@ async fn open_handle(
         network: opened.identity.network,
     }
     .store(directory)?;
-    Ok(handle)
+    Ok((handle, opened.features))
 }
 
 /// Host refusals that mean the provider must be set up again: it restarted
@@ -144,6 +144,8 @@ struct BoundWallet {
     directory: PathBuf,
     /// Handle for the provider process the last setup bound to.
     handle: std::sync::Mutex<String>,
+    /// Capabilities reported by the bound wallet's most recent `wallet_open`.
+    features: std::sync::Mutex<WalletFeatures>,
     /// Serializes setups. After a provider restart every in-flight call is
     /// refused at once; only one of them should run the setup and pin check.
     open_lock: tokio::sync::Mutex<()>,
@@ -185,19 +187,24 @@ impl BoundWallet {
         directory: &Path,
         allow_provisioning: bool,
     ) -> Result<Self> {
-        let handle = open_handle(&*transport, binding, directory, allow_provisioning).await?;
+        let (handle, features) =
+            open_handle(&*transport, binding, directory, allow_provisioning).await?;
         Ok(Self {
             transport,
             binding: binding.to_owned(),
             directory: directory.to_owned(),
             handle: std::sync::Mutex::new(handle),
+            features: std::sync::Mutex::new(features),
             open_lock: tokio::sync::Mutex::new(()),
             uncertain_retry_base: UNCERTAIN_RETRY_BASE,
             uncertain_deadline_threshold: HOST_DEADLINE_RESET_THRESHOLD,
         })
     }
     fn current_handle(&self) -> String {
-        self.handle.lock().unwrap().clone()
+        self.handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     /// Set up the restarted provider again and re-verify the pinned identity,
     /// unless another call already replaced `stale` while this one waited.
@@ -206,8 +213,16 @@ impl BoundWallet {
         if self.current_handle() != stale {
             return Ok(());
         }
-        let handle = open_handle(&*self.transport, &self.binding, &self.directory, false).await?;
-        *self.handle.lock().unwrap() = handle;
+        let (handle, features) =
+            open_handle(&*self.transport, &self.binding, &self.directory, false).await?;
+        *self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = handle;
+        *self
+            .features
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = features;
         Ok(())
     }
     async fn call<T: Serialize, R: DeserializeOwned>(
@@ -358,6 +373,12 @@ impl WalletProvider for BoundWallet {
         )
         .await
     }
+    fn features(&self) -> WalletFeatures {
+        self.features
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// Defers access to the host connection until initialization has completed.
@@ -415,6 +436,8 @@ mod tests {
         uncertain_remaining: AtomicU64,
         /// Optional delay before returning `Uncertain` (simulates host deadline).
         uncertain_delay: Mutex<Option<std::time::Duration>>,
+        /// Optional features override returned from `wallet_open`.
+        features_override: Mutex<Option<WalletFeatures>>,
     }
 
     impl FakeHost {
@@ -457,13 +480,17 @@ mod tests {
                     .unwrap()
                     .clone()
                     .unwrap_or_else(|| "wallet-1".into());
+                let features = self.features_override.lock().unwrap().clone();
+                let mut payload = json!({
+                    "identity": {"wallet_id": wallet_id, "provider": "fake", "network": "mainnet"},
+                    "created": false,
+                });
+                if let Some(features) = features {
+                    payload["features"] = serde_json::to_value(features).unwrap();
+                }
                 return Ok(BoundOperationResponse::Responded {
                     handle,
-                    output_json: json!({
-                        "identity": {"wallet_id": wallet_id, "provider": "fake", "network": "mainnet"},
-                        "created": false,
-                    })
-                    .to_string(),
+                    output_json: payload.to_string(),
                     is_error: false,
                 });
             };
@@ -638,5 +665,15 @@ mod tests {
             host.dispatched().len(),
             (MAX_UNCERTAIN_RETRIES + 4) as usize
         );
+    }
+
+    #[tokio::test]
+    async fn bound_wallet_retains_open_features() {
+        let host = Arc::new(FakeHost::default());
+        *host.features_override.lock().unwrap() = Some(WalletFeatures {
+            amountless_invoices: false,
+        });
+        let (wallet, _directory) = opened(&host).await;
+        assert!(!wallet.features().amountless_invoices);
     }
 }

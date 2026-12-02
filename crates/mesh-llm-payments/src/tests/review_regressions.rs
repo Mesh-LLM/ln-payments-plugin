@@ -373,3 +373,59 @@ async fn manual_send_still_succeeds_after_automatic_daily_budget_is_spent() -> R
     assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn fund_rejects_amountless_when_wallet_declares_no_amountless_support() -> Result<()> {
+    struct FixedAmountWallet(Arc<MockWallet>);
+    #[async_trait::async_trait]
+    impl WalletProvider for FixedAmountWallet {
+        async fn balance(&self) -> Result<crate::wallet::Balance> {
+            self.0.balance().await
+        }
+        async fn transactions(&self, limit: usize) -> Result<Vec<Transaction>> {
+            self.0.transactions(limit).await
+        }
+        async fn create_invoice(
+            &self,
+            amount_msat: Option<u64>,
+            expiry_secs: u32,
+        ) -> Result<Invoice> {
+            self.0.create_invoice(amount_msat, expiry_secs).await
+        }
+        async fn pay(
+            &self,
+            invoice: &Invoice,
+            amount_msat: u64,
+            max_total_msat: u64,
+        ) -> Result<Transaction, PayError> {
+            self.0.pay(invoice, amount_msat, max_total_msat).await
+        }
+        async fn lookup(&self, payment_hash: &str) -> Result<Option<Transaction>> {
+            self.0.lookup(payment_hash).await
+        }
+        async fn wait_for_payment(&self, payment_hash: &str) -> Result<Transaction> {
+            self.0.wait_for_payment(payment_hash).await
+        }
+        fn features(&self) -> mesh_llm_wallet::contract::WalletFeatures {
+            mesh_llm_wallet::contract::WalletFeatures {
+                amountless_invoices: false,
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let inner = Arc::new(MockWallet::default());
+    let service = PaymentService::with_provider(dir.path(), Arc::new(FixedAmountWallet(inner)))?;
+    let err = service
+        .control(ControlCommand::Fund { amount_msat: None })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("amountless"), "{err:#}");
+    let fixed = service
+        .control(ControlCommand::Fund {
+            amount_msat: Some(5_000),
+        })
+        .await?;
+    assert_eq!(fixed["amount_msat"], 5_000);
+    Ok(())
+}
