@@ -3355,3 +3355,55 @@ async fn blocked_peer_quote_does_not_stall_honest_buyer_and_deposit_failed_is_ra
     }
     assert!(rejected, "DepositFailed flood must be rate-limited");
 }
+
+#[tokio::test]
+async fn duplicate_inflight_paid_and_recover_floods_do_not_multiply_wallet_calls() {
+    let f = Fixture::new();
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission { terms, invoice } = admission else {
+        panic!("expected admission");
+    };
+    let hash = invoice.unwrap().payment_hash;
+    // Block wallet lookup on this unpaid deposit so the first `Paid` parks in flight.
+    *f.network.slow_lookup.lock().unwrap() = Some(hash.clone());
+    let seller = f.seller.clone();
+    let id = terms.id.clone();
+    let first_paid = tokio::spawn(async move { seller.channel("buyer", Message::Paid { id }).await });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // A duplicate `Paid` for the same id while the first is in flight returns
+    // immediately without spawning another wallet wait.
+    let started = std::time::Instant::now();
+    let dup = f
+        .seller
+        .channel("buyer", Message::Paid { id: terms.id.clone() })
+        .await
+        .unwrap();
+    assert!(dup.is_empty());
+    assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    first_paid.abort();
+
+    // Repeated `Recover` within cooldown skips wallet lookup on subsequent calls.
+    *f.network.slow_lookup.lock().unwrap() = None;
+    let first = f
+        .seller
+        .channel("buyer", Message::Recover { id: terms.id.clone() })
+        .await
+        .unwrap();
+    assert!(first.is_empty());
+    // Now mark the hash slow again: a rapid second `Recover` must hit the
+    // cached ledger path instead of touching the slow wallet lookup.
+    *f.network.slow_lookup.lock().unwrap() = Some(hash);
+    let started = std::time::Instant::now();
+    let second = f
+        .seller
+        .channel("buyer", Message::Recover { id: terms.id })
+        .await
+        .unwrap();
+    assert!(second.is_empty());
+    assert!(started.elapsed() < std::time::Duration::from_millis(50));
+}

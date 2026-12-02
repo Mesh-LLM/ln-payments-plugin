@@ -175,6 +175,22 @@ const MAX_REFUSED_PER_SELLER: usize = 64;
 /// Maximum `DepositFailed` discards accepted from one peer within `DEPOSIT_FAILED_WINDOW`.
 const MAX_DEPOSIT_FAILED_PER_WINDOW: usize = 10;
 const DEPOSIT_FAILED_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+/// Minimum interval between wallet-refreshing `Recover` calls for the same request ID.
+const RECOVER_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct PaidInflightGuard<'a> {
+    set: &'a std::sync::Mutex<BTreeSet<String>>,
+    id: String,
+}
+
+impl Drop for PaidInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
 
 pub struct Engine {
     known: std::sync::Mutex<BTreeSet<String>>,
@@ -185,6 +201,12 @@ pub struct Engine {
     /// Per-peer sliding window of recent `DepositFailed` messages to prevent
     /// quote/discard wallet invoice spam.
     deposit_failed_times: std::sync::Mutex<Recent<VecDeque<std::time::Instant>>>,
+    /// Seller: request IDs with an active `Paid` wait already in flight, so
+    /// duplicate `Paid` messages never spawn concurrent wallet long-polls.
+    paid_inflight: std::sync::Mutex<BTreeSet<String>>,
+    /// Seller: last wallet-refreshing `Recover` timestamp per request ID so
+    /// repeated `Recover` messages cannot flood wallet lookups.
+    recover_last: std::sync::Mutex<Recent<std::time::Instant>>,
     connected: connections::Connections,
     vouched: std::sync::Mutex<BTreeSet<String>>,
     ready_seen: std::sync::Mutex<BTreeSet<String>>,
@@ -243,6 +265,8 @@ impl Engine {
             known: Default::default(),
             quote_locks: Default::default(),
             deposit_failed_times: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            paid_inflight: Default::default(),
+            recover_last: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             connected: Default::default(),
             vouched: Default::default(),
             ready_seen: Default::default(),
@@ -410,6 +434,18 @@ impl Engine {
             }
             Message::Paid { id } => {
                 self.owner(peer, &id)?;
+                if !self
+                    .paid_inflight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(id.clone())
+                {
+                    return Ok(vec![]);
+                }
+                let _inflight = PaidInflightGuard {
+                    set: &self.paid_inflight,
+                    id: id.clone(),
+                };
                 if self
                     .service
                     .ledger
@@ -455,7 +491,12 @@ impl Engine {
             Message::Settlement { id, bill } => self.receive_settlement(peer, id, bill).await,
             Message::Recover { id } => {
                 self.owner(peer, &id)?;
-                Ok(match self.service.serve_recover(&id).await? {
+                let response = if self.allow_recover_refresh(&id) {
+                    self.service.serve_recover(&id).await?
+                } else {
+                    self.service.serve_recover_cached(&id).await?
+                };
+                Ok(match response {
                     ServeRecoverResponse::Billed { bill } => vec![Message::Settlement { id, bill }],
                     ServeRecoverResponse::Abandoned => vec![Message::Abandoned { id }],
                     ServeRecoverResponse::Pending => vec![],
@@ -1046,6 +1087,20 @@ impl Engine {
             "wrong admission owner"
         );
         Ok(())
+    }
+    fn allow_recover_refresh(&self, id: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut tracker = self
+            .recover_last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(last) = tracker.get(id)
+            && now.saturating_duration_since(*last) < RECOVER_COOLDOWN
+        {
+            return false;
+        }
+        *tracker.touch(id, || now) = now;
+        true
     }
     fn allow_deposit_failed(&self, peer: &str) -> bool {
         let now = std::time::Instant::now();

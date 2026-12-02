@@ -276,6 +276,7 @@ async fn run_with_setup(
     let metadata = payment_metadata(&name, version, manifest);
     let operations = control_operations(slot.clone());
     let messages = slot.clone();
+    let limiter = ChannelTaskLimiter::new(MAX_DETACHED_CHANNEL_TASKS, MAX_PEER_DETACHED_TASKS);
     let events = slot.clone();
     let startup = slot.clone();
     let engine = slot.clone();
@@ -312,19 +313,13 @@ async fn run_with_setup(
         })
         .on_channel_message(move |message, context| {
             let slot = messages.clone();
+            let limiter = limiter.clone();
             let mut context = context.owned();
             Box::pin(async move {
                 let engine = engine_of(&slot)?;
-                let detached = serde_json::from_slice::<Message>(&message.body).is_ok_and(|body| {
-                    matches!(
-                        body,
-                        Message::Settlement { .. }
-                            | Message::Recover { .. }
-                            | Message::Paid { .. }
-                            | Message::Admission { .. }
-                            | Message::Quote
-                    )
-                });
+                let peer = message.source_peer_id.clone();
+                let detached = serde_json::from_slice::<Message>(&message.body)
+                    .is_ok_and(|body| is_detached_message(&body));
                 let work = async move {
                     let result: Result<()> = async {
                         ensure!(message.channel == CHANNEL, "unexpected channel");
@@ -364,7 +359,7 @@ async fn run_with_setup(
                     }
                     result
                 };
-                dispatch_channel_work(detached, work).await
+                dispatch_channel_work(&limiter, &peer, detached, work).await
             })
         })
         .on_mesh_event(move |event, context| {
@@ -554,13 +549,94 @@ async fn replenish(
     Ok(())
 }
 
+const MAX_DETACHED_CHANNEL_TASKS: usize = 64;
+const MAX_PEER_DETACHED_TASKS: usize = 8;
+
+fn is_detached_message(body: &Message) -> bool {
+    matches!(
+        body,
+        Message::Settlement { .. }
+            | Message::Recover { .. }
+            | Message::Paid { .. }
+            | Message::Admission { .. }
+            | Message::Quote
+            | Message::Abandoned { .. }
+    )
+}
+
+#[derive(Clone)]
+struct ChannelTaskLimiter {
+    global: Arc<tokio::sync::Semaphore>,
+    per_peer: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    peer_limit: usize,
+}
+
+struct ChannelTaskPermit {
+    _global: tokio::sync::OwnedSemaphorePermit,
+    per_peer: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    peer: String,
+}
+
+impl Drop for ChannelTaskPermit {
+    fn drop(&mut self) {
+        let mut counts = self
+            .per_peer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.peer) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.peer);
+            }
+        }
+    }
+}
+
+impl ChannelTaskLimiter {
+    fn new(global_limit: usize, peer_limit: usize) -> Self {
+        Self {
+            global: Arc::new(tokio::sync::Semaphore::new(global_limit)),
+            per_peer: Arc::new(std::sync::Mutex::default()),
+            peer_limit,
+        }
+    }
+
+    fn try_acquire(&self, peer: &str) -> Option<ChannelTaskPermit> {
+        let global = self.global.clone().try_acquire_owned().ok()?;
+        let mut counts = self
+            .per_peer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = counts.entry(peer.to_owned()).or_insert(0);
+        if *count >= self.peer_limit {
+            return None;
+        }
+        *count += 1;
+        Some(ChannelTaskPermit {
+            _global: global,
+            per_peer: self.per_peer.clone(),
+            peer: peer.to_owned(),
+        })
+    }
+}
+
 async fn dispatch_channel_work(
+    limiter: &ChannelTaskLimiter,
+    peer: &str,
     detached: bool,
     work: impl std::future::Future<Output = Result<()>> + Send + 'static,
 ) -> Result<()> {
     if detached {
-        // Charges are durable; submissions retain the service payment lock.
-        tokio::spawn(work);
+        let Some(permit) = limiter.try_acquire(peer) else {
+            record_error(&anyhow::anyhow!(
+                "dropped detached channel message from {peer}: concurrency limit reached"
+            ));
+            return Ok(());
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = work.await;
+        });
         Ok(())
     } else {
         work.await
@@ -658,25 +734,63 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn settlement_does_not_hold_ordered_handler() {
+        let limiter = ChannelTaskLimiter::new(4, 2);
         let (release, blocked) = tokio::sync::oneshot::channel();
         let (finished, completion) = tokio::sync::oneshot::channel();
-        dispatch_channel_work(true, async move {
+        dispatch_channel_work(&limiter, "peer-a", true, async move {
             blocked.await?;
             let _ = finished.send(());
             Ok(())
         })
         .await
         .unwrap();
-        dispatch_channel_work(false, async { Ok(()) })
+        dispatch_channel_work(&limiter, "peer-a", false, async { Ok(()) })
             .await
             .unwrap();
         release.send(()).unwrap();
         completion.await.unwrap();
         assert!(
-            dispatch_channel_work(false, async { anyhow::bail!("failure") })
-                .await
-                .is_err()
+            dispatch_channel_work(&limiter, "peer-a", false, async {
+                anyhow::bail!("failure")
+            })
+            .await
+            .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn detached_channel_tasks_are_bounded_per_peer_and_abandoned_is_detached() {
+        assert!(is_detached_message(&Message::Abandoned { id: "x".into() }));
+        let limiter = ChannelTaskLimiter::new(4, 1);
+        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ran_first = ran.clone();
+        dispatch_channel_work(&limiter, "flooder", true, async move {
+            ran_first.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = blocked.await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // Second concurrent detached message from the same peer is dropped.
+        let ran_second = ran.clone();
+        dispatch_channel_work(&limiter, "flooder", true, async move {
+            ran_second.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // Another peer still has its own slot.
+        let (other_done, other_rx) = tokio::sync::oneshot::channel();
+        dispatch_channel_work(&limiter, "honest", true, async move {
+            let _ = other_done.send(());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        other_rx.await.unwrap();
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = release.send(());
     }
 
     #[test]
