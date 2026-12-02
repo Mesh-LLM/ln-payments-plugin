@@ -2818,3 +2818,158 @@ async fn buyer_wait_fails_closed_when_ready_flag_lacks_admission_id() {
         .unwrap();
     assert_eq!(decision.status, Some(402));
 }
+
+#[tokio::test]
+async fn peer_down_clears_ready_tickets_and_final_paid_never_sends_ready() {
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    // Disconnect must drop stale ready tickets so a restarted seller isn't
+    // dispatched against a dead ticket.
+    f.buyer.peer_down("seller");
+    let timed_out = f
+        .buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            None,
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(timed_out.status, Some(402));
+
+    // If the seller did not restart and re-confirms Ready on reconnect, the
+    // buyer accepts it again.
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    assert_eq!(
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+
+    // Complete a final settlement: Paid must NOT emit Ready, and a forged or
+    // replayed Ready for a completed admission must be rejected even after restart.
+    f.seller.gate(&gate("x", "buyer")).unwrap();
+    let (_, bill) = f
+        .seller
+        .terminal(&terminal(
+            "x",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let paid = f.buyer.channel("seller", bill).await.unwrap().remove(0);
+    let replies = f.seller.channel("buyer", paid).await.unwrap();
+    assert!(
+        !replies.iter().any(|m| matches!(m, Message::Ready { .. })),
+        "confirming a final bill must not emit Message::Ready"
+    );
+    assert!(
+        f.buyer
+            .channel("seller", Message::Ready { id: id.clone() })
+            .await
+            .is_err(),
+        "Ready for a completed admission must be rejected"
+    );
+    // Even after a buyer restart (empty ready_seen), a stale Ready for the
+    // completed id is still rejected via ledger state.
+    let Fixture {
+        buyer,
+        network,
+        _buyer_dir,
+        ..
+    } = f;
+    drop(buyer);
+    let reopened = Engine::new(
+        Arc::new(
+            PaymentService::with_provider(
+                _buyer_dir.path(),
+                Arc::new(Wallet(network.clone(), false)),
+            )
+            .unwrap(),
+        ),
+        "706179",
+        100_000,
+        _buyer_dir.path(),
+    )
+    .unwrap();
+    assert!(
+        reopened
+            .channel("seller", Message::Ready { id })
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn concurrent_ready_tickets_for_same_model_are_queued_without_overwrite() {
+    let f = Fixture::new();
+    let id1 = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id1.clone() })
+        .await
+        .unwrap();
+    let second_invoice = f
+        .seller
+        .service
+        .wallet()
+        .await
+        .unwrap()
+        .create_invoice(Some(1_000), 600)
+        .await
+        .unwrap();
+    let id2 = "second-ready".to_string();
+    f.buyer
+        .channel(
+            "seller",
+            Message::Admission {
+                terms: AdmissionTerms {
+                    id: id2.clone(),
+                    model: "model".into(),
+                    pricing: price(),
+                    deposit_msat: 1_000,
+                    min_payment_msat: 1_000,
+                },
+                invoice: Some(second_invoice),
+            },
+        )
+        .await
+        .unwrap();
+    f.buyer
+        .channel("seller", Message::Ready { id: id2 })
+        .await
+        .unwrap();
+    // Both queued ready tickets can be claimed in order without overwriting.
+    for _ in 0..2 {
+        assert_eq!(
+            f.buyer
+                .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+                .await
+                .unwrap()
+                .decision,
+            Decision::Abstain
+        );
+    }
+    let empty = f
+        .buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            None,
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty.status, Some(402));
+}

@@ -174,8 +174,8 @@ pub struct Engine {
     /// concurrent unsolicited admissions before the current ticket is used.
     buyer_inflight: std::sync::Mutex<BTreeMap<(String, String), String>>,
     buyer_ready: std::sync::Mutex<BTreeSet<(String, String)>>,
-    /// The ready admission each `buyer_ready` entry stands for.
-    ready_ids: std::sync::Mutex<BTreeMap<(String, String), String>>,
+    /// The ready admissions each `buyer_ready` entry stands for, in arrival order.
+    ready_ids: std::sync::Mutex<BTreeMap<(String, String), VecDeque<String>>>,
     /// Seller rates refused as above this payer's rate ceiling, by seller and
     /// model. A request for the pair is refused at once while the current
     /// ceiling still refuses them; a raised ceiling drops the entry and quotes
@@ -333,15 +333,15 @@ impl Engine {
                 // A paid final may clear the strike limit while a prepared
                 // ticket is waiting at ingress, not only when a ticket readies.
                 self.changed.notify_waiters();
+                let mut replies = Vec::new();
                 if matches!(settlement, ServeRecoverResponse::Pending)
                     && !self.tickets.consumed(&id, peer)?
                 {
                     self.tickets.ready(&id, peer)?;
                     self.changed.notify_waiters();
-                }
-                let model = self.tickets.model(&id)?;
-                let mut replies = vec![Message::Ready { id }];
-                if matches!(settlement, ServeRecoverResponse::Billed { .. }) {
+                    replies.push(Message::Ready { id });
+                } else if matches!(settlement, ServeRecoverResponse::Billed { .. }) {
+                    let model = self.tickets.model(&id)?;
                     replies.extend(self.quote(peer, model.as_deref()).await?);
                 }
                 Ok(replies)
@@ -474,14 +474,17 @@ impl Engine {
                 bail!("admission already pending for this model");
             }
         }
-        if let Some(ready) = self.ready_ids.lock().unwrap().get(&key)
-            && ready != id
-            && matches!(
-                self.service.ledger.request_state(ready)?.as_deref(),
-                Some("pending" | "approved")
-            )
-        {
-            bail!("ready ticket already pending for this model");
+        if let Some(queue) = self.ready_ids.lock().unwrap().get(&key) {
+            for ready in queue {
+                if ready != id
+                    && matches!(
+                        self.service.ledger.request_state(ready)?.as_deref(),
+                        Some("pending" | "approved")
+                    )
+                {
+                    bail!("ready ticket already pending for this model");
+                }
+            }
         }
         inflight.insert(key, id.to_owned());
         Ok(true)
@@ -659,9 +662,18 @@ impl Engine {
             .request_terms(&id)?
             .context("unknown ready ticket")?;
         ensure!(terms.peer == peer, "ready from wrong seller");
+        ensure!(
+            self.service.ledger.request_state(&id)?.as_deref() == Some("approved"),
+            "ready ticket is no longer open"
+        );
         if self.ready_seen.lock().unwrap().insert(id.clone()) {
             let key = (peer.to_owned(), terms.model);
-            self.ready_ids.lock().unwrap().insert(key.clone(), id);
+            self.ready_ids
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .or_default()
+                .push_back(id);
             self.buyer_ready.lock().unwrap().insert(key);
             self.changed.notify_waiters();
         }
@@ -827,6 +839,29 @@ impl Engine {
             .lock()
             .unwrap()
             .retain(|(seller, _), _| seller != peer);
+        let cleared: Vec<String> = {
+            let mut ready_ids = self.ready_ids.lock().unwrap();
+            let mut removed = Vec::new();
+            ready_ids.retain(|(seller, _), ids| {
+                if seller == peer {
+                    removed.extend(ids.drain(..));
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+        self.buyer_ready
+            .lock()
+            .unwrap()
+            .retain(|(seller, _)| seller != peer);
+        if !cleared.is_empty() {
+            let mut seen = self.ready_seen.lock().unwrap();
+            for id in cleared {
+                seen.remove(&id);
+            }
+        }
         self.connected.disconnect(peer);
         // A later connection quotes again; until then requests reach `peer_up`.
         self.refused
@@ -1045,12 +1080,8 @@ impl Engine {
     }
     /// The refusal for a claimed ready ticket whose terms exceed the current
     /// ceiling (it was readied under an earlier, higher one), or `None`.
-    fn ready_refusal(&self, peer: &str, model: &str) -> Result<Option<OpenAiExchangeDecision>> {
-        let key = (peer.to_owned(), model.to_owned());
-        let Some(id) = self.ready_ids.lock().unwrap().get(&key).cloned() else {
-            return Ok(None);
-        };
-        let Some(terms) = self.service.ledger.request_terms(&id)? else {
+    fn ready_refusal(&self, peer: &str, model: &str, id: &str) -> Result<Option<OpenAiExchangeDecision>> {
+        let Some(terms) = self.service.ledger.request_terms(id)? else {
             return Ok(None);
         };
         Ok(self
@@ -1099,6 +1130,29 @@ impl Engine {
             ..Default::default()
         }
     }
+    fn pop_ready_ticket(&self, key: &(String, String)) -> Option<String> {
+        let mut ready_ids = self.ready_ids.lock().unwrap();
+        let queue = ready_ids.get_mut(key)?;
+        let id = queue.pop_front()?;
+        let empty = queue.is_empty();
+        if empty {
+            ready_ids.remove(key);
+            self.buyer_ready.lock().unwrap().remove(key);
+        }
+        Some(id)
+    }
+    fn push_ready_ticket_front(&self, key: (String, String), id: String) {
+        self.ready_ids
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .push_front(id);
+        self.buyer_ready.lock().unwrap().insert(key);
+        // Wake a concurrent request that missed the ticket while this one held
+        // it, so it is not left to the 28 s wait.
+        self.changed.notify_waiters();
+    }
     /// Only an authenticated seller's Ready permits dispatch, never Hello timing.
     pub async fn buyer_wait(
         &self,
@@ -1117,29 +1171,21 @@ impl Engine {
             if let Some(refusal) = self.rate_refusal(peer, model)? {
                 return Ok(refusal);
             }
-            if self.buyer_ready.lock().unwrap().remove(&key) {
+            if let Some(id) = self.pop_ready_ticket(&key) {
                 // The policy may have changed while this request waited for
                 // Ready: claim the ticket only if buying is still permitted.
                 if !self.buyer_enabled(peer).await {
-                    self.buyer_ready.lock().unwrap().insert(key);
-                    self.changed.notify_waiters();
+                    self.push_ready_ticket_front(key, id);
                     return Ok(payment_required());
                 }
                 // A ticket readied under a higher ceiling stays ready, unsent,
                 // for a later raise. Checked after the claim, so a Ready that
                 // arrives meanwhile cannot slip past it.
-                let refusal = self.ready_refusal(peer, model);
+                let refusal = self.ready_refusal(peer, model, &id);
                 if !matches!(refusal, Ok(None)) {
-                    self.buyer_ready.lock().unwrap().insert(key);
-                    // Wake a concurrent request that missed the ticket while this
-                    // one held it, so it is not left to the 28 s wait.
-                    self.changed.notify_waiters();
+                    self.push_ready_ticket_front(key, id);
                     return refusal.map(|refusal| refusal.unwrap_or_else(payment_required));
                 }
-                let id = self.ready_ids.lock().unwrap().remove(&key);
-                let Some(id) = id else {
-                    continue;
-                };
                 self.release_buyer_admission(peer, model, &id);
                 self.service.ledger.mark_metered_dispatched(&id)?;
                 if let Some(exchange) = exchange {
