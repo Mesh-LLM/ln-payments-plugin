@@ -115,6 +115,21 @@ impl Tickets {
             |r| r.get(0),
         )?)
     }
+    pub fn exists(&self, id: &str, peer: &str) -> Result<bool> {
+        Ok(self.0.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM tickets WHERE id=?1 AND peer=?2)",
+            params![id, peer],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn outstanding_count(&self, peer: &str) -> Result<u64> {
+        let count: i64 = self.0.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM tickets WHERE peer=?1 AND exchange IS NULL",
+            [peer],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    }
 }
 
 #[cfg(test)]

@@ -15,21 +15,67 @@ pub fn configure(timing: Option<PathBuf>, error: Option<PathBuf>) -> anyhow::Res
         .set((timing, error))
         .map_err(|_| anyhow::anyhow!("payment runtime already configured"))
 }
-pub fn record_error(error: &anyhow::Error) {
-    let Ok(_guard) = RECORD_WRITE.lock() else {
-        return;
-    };
+const ERROR_LOG_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+const ERROR_LOG_BURST: u32 = 64;
+
+struct ErrorRateState {
+    window_start: Option<Instant>,
+    count: u32,
+    suppressed: u64,
+}
+
+static ERROR_RATE: Mutex<ErrorRateState> = Mutex::new(ErrorRateState {
+    window_start: None,
+    count: 0,
+    suppressed: 0,
+});
+
+fn write_error_line(message: &str) {
     if let Some(path) = LOG_PATHS.get().and_then(|paths| paths.1.as_ref())
         && let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
     {
-        let _ = writeln!(file, "{}", serde_json::json!({"error":error.to_string()}));
+        let _ = writeln!(file, "{}", serde_json::json!({"error": message}));
         return;
     }
     // No error log configured: stderr, so a failure is never unrecorded.
-    eprintln!("pay-lightning: {error:#}");
+    eprintln!("pay-lightning: {message}");
+}
+
+pub fn record_error(error: &anyhow::Error) {
+    let Ok(_guard) = RECORD_WRITE.lock() else {
+        return;
+    };
+    let suppressed_before = {
+        let Ok(mut rate) = ERROR_RATE.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let reset = rate
+            .window_start
+            .is_none_or(|start| now.saturating_duration_since(start) >= ERROR_LOG_WINDOW);
+        let suppressed = if reset {
+            rate.window_start = Some(now);
+            rate.count = 0;
+            std::mem::take(&mut rate.suppressed)
+        } else {
+            0
+        };
+        if rate.count >= ERROR_LOG_BURST {
+            rate.suppressed = rate.suppressed.saturating_add(1);
+            return;
+        }
+        rate.count += 1;
+        suppressed
+    };
+    if suppressed_before > 0 {
+        write_error_line(&format!(
+            "suppressed {suppressed_before} repeated error records"
+        ));
+    }
+    write_error_line(&error.to_string());
 }
 static RECORD_WRITE: Mutex<()> = Mutex::new(());
 

@@ -175,21 +175,42 @@ const MAX_REFUSED_PER_SELLER: usize = 64;
 /// Maximum `DepositFailed` discards accepted from one peer within `DEPOSIT_FAILED_WINDOW`.
 const MAX_DEPOSIT_FAILED_PER_WINDOW: usize = 10;
 const DEPOSIT_FAILED_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
-/// Minimum interval between wallet-refreshing `Recover` calls for the same request ID.
+/// Minimum interval between wallet-refreshing `Recover` or `Paid` lookup calls
+/// for the same request ID.
 const RECOVER_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum wallet-refreshing `Recover`/`Paid` lookups per peer per `RECOVER_COOLDOWN`.
+const MAX_PEER_RECOVER_REFRESHES: usize = 16;
+/// Maximum time `receive_paid` waits inline for a cold deposit before handing
+/// off confirmation to the background receipt sweep.
+const PAID_DEPOSIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Maximum parked HTTP admission gate waiters per peer and globally.
 const MAX_GATE_WAITERS_PER_PEER: usize = 4;
 const MAX_GATE_WAITERS_TOTAL: usize = 64;
+/// Tighter caps for `known` peers that do not hold an outstanding ticket for
+/// the requested model, so ticketless peers cannot starve ticketed buyers.
+const MAX_TICKETLESS_GATE_WAITERS_PER_PEER: usize = 1;
+const MAX_TICKETLESS_GATE_WAITERS_TOTAL: usize = 16;
+/// Maximum combined unpaid finals, in-flight exchanges, and outstanding tickets
+/// one peer may hold concurrently before `quote`/`replenish` pauses issuing new
+/// admissions. Enforced at ticket issuance so an already-readied ticket is
+/// never stranded at `gate`.
+const MAX_CONCURRENT_UNPAID_PER_PEER: u64 = 6;
+/// Upper bound on how long an in-flight exchange record lives in memory if the
+/// host never delivers `exchange_finished`.
+const INFLIGHT_EXCHANGE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 #[derive(Default)]
 struct GateWaiters {
     total: usize,
+    ticketless_total: usize,
     per_peer: std::collections::HashMap<String, usize>,
+    ticketless_per_peer: std::collections::HashMap<String, usize>,
 }
 
 struct GateWaiterGuard<'a> {
     waiters: &'a std::sync::Mutex<GateWaiters>,
     peer: String,
+    ticketless: bool,
 }
 
 impl Drop for GateWaiterGuard<'_> {
@@ -205,6 +226,29 @@ impl Drop for GateWaiterGuard<'_> {
                 waiters.per_peer.remove(&self.peer);
             }
         }
+        if self.ticketless {
+            waiters.ticketless_total = waiters.ticketless_total.saturating_sub(1);
+            if let Some(count) = waiters.ticketless_per_peer.get_mut(&self.peer) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    waiters.ticketless_per_peer.remove(&self.peer);
+                }
+            }
+        }
+    }
+}
+
+struct InflightExchangeGuard<'a> {
+    engine: &'a Engine,
+    peer: String,
+    exchange: String,
+}
+
+impl Drop for InflightExchangeGuard<'_> {
+    fn drop(&mut self) {
+        self.engine
+            .finish_inflight_exchange(&self.peer, &self.exchange);
+        self.engine.changed.notify_waiters();
     }
 }
 
@@ -222,6 +266,11 @@ impl Drop for PaidInflightGuard<'_> {
     }
 }
 
+type InflightExchanges = std::collections::HashMap<
+    String,
+    std::collections::HashMap<String, (String, std::time::Instant)>,
+>;
+
 pub struct Engine {
     known: std::sync::Mutex<BTreeSet<String>>,
     /// Per-peer quote lock so one strike-blocked peer never stalls honest buyers.
@@ -237,8 +286,17 @@ pub struct Engine {
     /// Seller: last wallet-refreshing `Recover` timestamp per request ID so
     /// repeated `Recover` messages cannot flood wallet lookups.
     recover_last: std::sync::Mutex<Recent<std::time::Instant>>,
+    /// Seller: last wallet-refreshing `Paid` lookup timestamp per request ID so
+    /// repeated `Paid` messages cannot bypass recovery pacing.
+    paid_refresh_last: std::sync::Mutex<Recent<std::time::Instant>>,
+    /// Seller: per-peer sliding window of wallet-refreshing `Recover`/`Paid`
+    /// lookups across distinct IDs.
+    peer_refresh_times: std::sync::Mutex<Recent<VecDeque<std::time::Instant>>>,
     /// Seller: active parked `gate_wait` requests, bounded per peer and globally.
     gate_waiters: std::sync::Mutex<GateWaiters>,
+    /// Seller: in-flight exchanges admitted by `gate` and not yet finalized by
+    /// `terminal`, mapping `peer -> exchange -> (admission_id, started_at)`.
+    inflight_exchanges: std::sync::Mutex<InflightExchanges>,
     connected: connections::Connections,
     vouched: std::sync::Mutex<BTreeSet<String>>,
     ready_seen: std::sync::Mutex<BTreeSet<String>>,
@@ -299,7 +357,10 @@ impl Engine {
             deposit_failed_times: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             paid_inflight: Default::default(),
             recover_last: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            paid_refresh_last: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            peer_refresh_times: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             gate_waiters: Default::default(),
+            inflight_exchanges: Default::default(),
             connected: Default::default(),
             vouched: Default::default(),
             ready_seen: Default::default(),
@@ -465,70 +526,23 @@ impl Engine {
             Message::Admission { terms, invoice } => {
                 self.accept_admission(peer, terms, invoice).await
             }
-            Message::Paid { id } => {
-                self.owner(peer, &id)?;
-                if !self
-                    .paid_inflight
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(id.clone())
-                {
-                    return Ok(vec![]);
-                }
-                let _inflight = PaidInflightGuard {
-                    set: &self.paid_inflight,
-                    id: id.clone(),
-                };
-                if self
-                    .service
-                    .ledger
-                    .metered_invoice(
-                        &id,
-                        mesh_llm_payments::ledger::metered_invoices::MeteredInvoiceKind::Deposit,
-                    )?
-                    .is_some()
-                    && !self.service.ledger.metered_past_admission(&id)?
-                {
-                    let settled = self.service.serve_deposit_confirmed(&id).await?;
-                    if let Some(receipt) = self.service.ledger.metered_invoice(
-                        &id,
-                        mesh_llm_payments::ledger::metered_invoices::MeteredInvoiceKind::Deposit,
-                    )? {
-                        self.lifecycle
-                            .provider_deposit(&id, &receipt.invoice, settled);
-                    }
-                }
-                let settlement = self.service.serve_recover(&id).await?;
-                if let ServeRecoverResponse::Billed { bill } = &settlement
-                    && bill.settled
-                    && let Some(invoice) = &bill.invoice
-                {
-                    self.observe_final_received(&id, invoice).await;
-                }
-                // A paid final may clear the strike limit while a prepared
-                // ticket is waiting at ingress, not only when a ticket readies.
-                self.changed.notify_waiters();
-                let mut replies = Vec::new();
-                if matches!(settlement, ServeRecoverResponse::Pending)
-                    && !self.tickets.consumed(&id, peer)?
-                {
-                    self.tickets.ready(&id, peer)?;
-                    self.changed.notify_waiters();
-                    replies.push(Message::Ready { id });
-                } else if matches!(settlement, ServeRecoverResponse::Billed { .. }) {
-                    let model = self.tickets.model(&id)?;
-                    replies.extend(self.quote(peer, model.as_deref()).await?);
-                }
-                Ok(replies)
-            }
+            Message::Paid { id } => self.receive_paid(peer, id).await,
             Message::Settlement { id, bill } => self.receive_settlement(peer, id, bill).await,
             Message::Recover { id } => {
                 self.owner(peer, &id)?;
-                let response = if self.allow_recover_refresh(&id) {
+                let response = if self.allow_recover_refresh(peer, &id) {
                     self.service.serve_recover(&id).await?
                 } else {
                     self.service.serve_recover_cached(&id).await?
                 };
+                if let ServeRecoverResponse::Billed { bill } = &response
+                    && bill.settled
+                {
+                    if let Some(invoice) = &bill.invoice {
+                        self.observe_final_received(&id, invoice).await;
+                    }
+                    self.changed.notify_waiters();
+                }
                 Ok(match response {
                     ServeRecoverResponse::Billed { bill } => vec![Message::Settlement { id, bill }],
                     ServeRecoverResponse::Abandoned => vec![Message::Abandoned { id }],
@@ -616,6 +630,86 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn set_unpriced_ttl(&mut self, ttl: std::time::Duration) {
         self.unpriced_ttl = ttl;
+    }
+    /// Seller: confirm a buyer's payment notification, deduplicating
+    /// concurrent waits for the same admission id.
+    async fn receive_paid(&self, peer: &str, id: String) -> Result<Vec<Message>> {
+        self.owner(peer, &id)?;
+        if !self
+            .paid_inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.clone())
+        {
+            return Ok(vec![]);
+        }
+        let _inflight = PaidInflightGuard {
+            set: &self.paid_inflight,
+            id: id.clone(),
+        };
+        if self
+            .service
+            .ledger
+            .metered_invoice(
+                &id,
+                mesh_llm_payments::ledger::metered_invoices::MeteredInvoiceKind::Deposit,
+            )?
+            .is_some()
+            && !self.service.ledger.metered_past_admission(&id)?
+        {
+            // Never wait for a deposit whose ticket was already discarded by
+            // `DepositFailed` or restart.
+            if !self.tickets.exists(&id, peer)? {
+                return Ok(vec![]);
+            }
+            // Bound inline deposit waiting so a malicious peer cannot park a
+            // worker for the full 60 s invoice lifetime; any delayed receipt is
+            // confirmed and readied by the background receipt sweep.
+            let settled = match tokio::time::timeout(
+                PAID_DEPOSIT_WAIT,
+                self.service.serve_deposit_confirmed(&id),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => return Ok(vec![]),
+            };
+            if let Some(receipt) = self.service.ledger.metered_invoice(
+                &id,
+                mesh_llm_payments::ledger::metered_invoices::MeteredInvoiceKind::Deposit,
+            )? {
+                self.lifecycle
+                    .provider_deposit(&id, &receipt.invoice, settled);
+            }
+        }
+        let settlement = if self.service.ledger.metered_is_admitted(&id)? {
+            self.service.serve_recover_cached(&id).await?
+        } else if self.allow_paid_recover_refresh(peer, &id) {
+            self.service.serve_recover(&id).await?
+        } else {
+            self.service.serve_recover_cached(&id).await?
+        };
+        if let ServeRecoverResponse::Billed { bill } = &settlement
+            && bill.settled
+            && let Some(invoice) = &bill.invoice
+        {
+            self.observe_final_received(&id, invoice).await;
+        }
+        // A paid final may clear the strike limit while a prepared
+        // ticket is waiting at ingress, not only when a ticket readies.
+        self.changed.notify_waiters();
+        let mut replies = Vec::new();
+        if matches!(settlement, ServeRecoverResponse::Pending)
+            && !self.tickets.consumed(&id, peer)?
+        {
+            self.tickets.ready(&id, peer)?;
+            self.changed.notify_waiters();
+            replies.push(Message::Ready { id });
+        } else if matches!(settlement, ServeRecoverResponse::Billed { .. }) {
+            let model = self.tickets.model(&id)?;
+            replies.extend(self.quote(peer, model.as_deref()).await?);
+        }
+        Ok(replies)
     }
     /// Seller: remember the models `peer` named, for `quote`.
     fn receive_hello(&self, peer: &str, version: u32, models: Vec<String>) -> Result<Vec<Message>> {
@@ -1122,18 +1216,60 @@ impl Engine {
         );
         Ok(())
     }
-    fn allow_recover_refresh(&self, id: &str) -> bool {
-        let now = std::time::Instant::now();
+    fn allow_peer_refresh(&self, peer: &str, now: std::time::Instant) -> bool {
         let mut tracker = self
-            .recover_last
+            .peer_refresh_times
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(last) = tracker.get(id)
-            && now.saturating_duration_since(*last) < RECOVER_COOLDOWN
+        let times = tracker.touch(peer, VecDeque::new);
+        while times
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= RECOVER_COOLDOWN)
         {
+            times.pop_front();
+        }
+        if times.len() >= MAX_PEER_RECOVER_REFRESHES {
             return false;
         }
-        *tracker.touch(id, || now) = now;
+        times.push_back(now);
+        true
+    }
+    fn allow_recover_refresh(&self, peer: &str, id: &str) -> bool {
+        let now = std::time::Instant::now();
+        {
+            let mut tracker = self
+                .recover_last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(last) = tracker.get(id)
+                && now.saturating_duration_since(*last) < RECOVER_COOLDOWN
+            {
+                return false;
+            }
+            if !self.allow_peer_refresh(peer, now) {
+                return false;
+            }
+            *tracker.touch(id, || now) = now;
+        }
+        true
+    }
+    fn allow_paid_recover_refresh(&self, peer: &str, id: &str) -> bool {
+        let now = std::time::Instant::now();
+        {
+            let mut tracker = self
+                .paid_refresh_last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(last) = tracker.get(id)
+                && now.saturating_duration_since(*last) < RECOVER_COOLDOWN
+            {
+                return false;
+            }
+            if !self.allow_peer_refresh(peer, now) {
+                return false;
+            }
+            *tracker.touch(id, || now) = now;
+        }
         true
     }
     fn allow_deposit_failed(&self, peer: &str) -> bool {
@@ -1190,6 +1326,9 @@ impl Engine {
                     replies.push(serde_json::from_str(&admission)?);
                 }
                 continue;
+            }
+            if self.peer_unpaid_exposure(peer)? >= MAX_CONCURRENT_UNPAID_PER_PEER {
+                break;
             }
 
             let id = uuid::Uuid::new_v4().to_string();
@@ -1557,7 +1696,7 @@ impl Engine {
             }
         }
     }
-    fn try_enter_gate_wait(&self, peer: &str) -> Option<GateWaiterGuard<'_>> {
+    fn try_enter_gate_wait(&self, peer: &str, ticketless: bool) -> Option<GateWaiterGuard<'_>> {
         let mut waiters = self
             .gate_waiters
             .lock()
@@ -1566,11 +1705,25 @@ impl Engine {
         if waiters.total >= MAX_GATE_WAITERS_TOTAL || peer_count >= MAX_GATE_WAITERS_PER_PEER {
             return None;
         }
+        if ticketless {
+            let ticketless_peer = waiters.ticketless_per_peer.get(peer).copied().unwrap_or(0);
+            if waiters.ticketless_total >= MAX_TICKETLESS_GATE_WAITERS_TOTAL
+                || ticketless_peer >= MAX_TICKETLESS_GATE_WAITERS_PER_PEER
+            {
+                return None;
+            }
+            waiters.ticketless_total += 1;
+            *waiters
+                .ticketless_per_peer
+                .entry(peer.to_owned())
+                .or_insert(0) += 1;
+        }
         waiters.total += 1;
         *waiters.per_peer.entry(peer.to_owned()).or_insert(0) += 1;
         Some(GateWaiterGuard {
             waiters: &self.gate_waiters,
             peer: peer.to_owned(),
+            ticketless,
         })
     }
     pub async fn gate_wait(
@@ -1604,13 +1757,83 @@ impl Engine {
                 return Ok(decision);
             }
             if _waiter_guard.is_none() {
-                let Some(guard) = self.try_enter_gate_wait(peer) else {
+                let ticketless = !self.tickets.outstanding(peer, model)?;
+                let Some(guard) = self.try_enter_gate_wait(peer, ticketless) else {
                     return Ok(decision);
                 };
                 _waiter_guard = Some(guard);
             }
             if tokio::time::timeout_at(until, notified).await.is_err() {
                 return Ok(decision);
+            }
+        }
+    }
+    fn inflight_exchange_count(&self, peer: &str) -> u64 {
+        let snapshot: Vec<(String, String, std::time::Instant)> = {
+            let inflight = self
+                .inflight_exchanges
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inflight
+                .get(peer)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|(ex, (id, at))| (ex.clone(), id.clone(), *at))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut stale = Vec::new();
+        let mut active = 0u64;
+        for (exchange, id, started) in snapshot {
+            let still_open = started.elapsed() < INFLIGHT_EXCHANGE_TTL
+                && self.service.ledger.metered_is_admitted(&id).unwrap_or(true);
+            if still_open {
+                active += 1;
+            } else {
+                stale.push(exchange);
+            }
+        }
+        if !stale.is_empty() {
+            let mut inflight = self
+                .inflight_exchanges
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entries) = inflight.get_mut(peer) {
+                for exchange in stale {
+                    entries.remove(&exchange);
+                }
+                if entries.is_empty() {
+                    inflight.remove(peer);
+                }
+            }
+        }
+        active
+    }
+    fn peer_unpaid_exposure(&self, peer: &str) -> Result<u64> {
+        let unpaid = self.service.ledger.metered_unpaid_finals(peer)?;
+        let inflight = self.inflight_exchange_count(peer);
+        let outstanding = self.tickets.outstanding_count(peer)?;
+        Ok(unpaid.saturating_add(inflight).saturating_add(outstanding))
+    }
+    fn note_inflight_exchange(&self, peer: &str, exchange: &str, id: String) {
+        self.inflight_exchanges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(peer.to_owned())
+            .or_default()
+            .insert(exchange.to_owned(), (id, std::time::Instant::now()));
+    }
+    fn finish_inflight_exchange(&self, peer: &str, exchange: &str) {
+        let mut inflight = self
+            .inflight_exchanges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(exchanges) = inflight.get_mut(peer) {
+            exchanges.remove(exchange);
+            if exchanges.is_empty() {
+                inflight.remove(peer);
             }
         }
     }
@@ -1634,6 +1857,9 @@ impl Engine {
             && self.tickets.consume(peer, model, exchange)?
         {
             self.provider_dispatched(exchange)?;
+            if let Some((_, id)) = self.tickets.exchange(exchange)? {
+                self.note_inflight_exchange(peer, exchange, id);
+            }
             return Ok(OpenAiExchangeDecision {
                 decision: Decision::Allow,
                 ..Default::default()
@@ -1676,6 +1902,11 @@ impl Engine {
         let active = self.tickets.exchange(exchange)?;
         let Some((peer, id)) = active else {
             return Ok(None);
+        };
+        let _inflight_guard = InflightExchangeGuard {
+            engine: self,
+            peer: peer.clone(),
+            exchange: exchange.to_owned(),
         };
         let usage = reported_usage(event);
         let message = if let Some(usage) = usage {

@@ -3373,14 +3373,20 @@ async fn duplicate_inflight_paid_and_recover_floods_do_not_multiply_wallet_calls
     *f.network.slow_lookup.lock().unwrap() = Some(hash.clone());
     let seller = f.seller.clone();
     let id = terms.id.clone();
-    let first_paid = tokio::spawn(async move { seller.channel("buyer", Message::Paid { id }).await });
+    let first_paid =
+        tokio::spawn(async move { seller.channel("buyer", Message::Paid { id }).await });
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     // A duplicate `Paid` for the same id while the first is in flight returns
     // immediately without spawning another wallet wait.
     let started = std::time::Instant::now();
     let dup = f
         .seller
-        .channel("buyer", Message::Paid { id: terms.id.clone() })
+        .channel(
+            "buyer",
+            Message::Paid {
+                id: terms.id.clone(),
+            },
+        )
         .await
         .unwrap();
     assert!(dup.is_empty());
@@ -3391,7 +3397,12 @@ async fn duplicate_inflight_paid_and_recover_floods_do_not_multiply_wallet_calls
     *f.network.slow_lookup.lock().unwrap() = None;
     let first = f
         .seller
-        .channel("buyer", Message::Recover { id: terms.id.clone() })
+        .channel(
+            "buyer",
+            Message::Recover {
+                id: terms.id.clone(),
+            },
+        )
         .await
         .unwrap();
     assert!(first.is_empty());
@@ -3421,9 +3432,9 @@ async fn gate_wait_bounds_parked_waiters_and_rejects_blocked_peer_without_ticket
         )
         .await
         .unwrap();
-    // Fill all per-peer gate_wait slots with long-lived waiters.
+    // Ticketless peers get only MAX_TICKETLESS_GATE_WAITERS_PER_PEER parked slots.
     let mut parked = Vec::new();
-    for i in 0..super::MAX_GATE_WAITERS_PER_PEER {
+    for i in 0..super::MAX_TICKETLESS_GATE_WAITERS_PER_PEER {
         let seller = f.seller.clone();
         parked.push(tokio::spawn(async move {
             seller
@@ -3435,7 +3446,7 @@ async fn gate_wait_bounds_parked_waiters_and_rejects_blocked_peer_without_ticket
         }));
     }
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-    // The next request beyond the per-peer cap must return 402 immediately.
+    // The next ticketless request beyond the tighter cap returns 402 immediately.
     let started = std::time::Instant::now();
     let overflow = f
         .seller
@@ -3464,4 +3475,152 @@ async fn gate_wait_bounds_parked_waiters_and_rejects_blocked_peer_without_ticket
         .unwrap();
     assert_eq!(after_down.status, Some(402));
     assert!(started.elapsed() < std::time::Duration::from_millis(100));
+}
+
+#[tokio::test]
+async fn inflight_unsettled_exchanges_cap_new_warm_tickets_without_stranding_ready_tickets() {
+    let f = Fixture::new();
+    seed_warm_standing(&f).await;
+    // Start MAX_CONCURRENT_UNPAID_PER_PEER concurrent requests without finishing any.
+    for index in 0..super::MAX_CONCURRENT_UNPAID_PER_PEER {
+        let event = gate(&format!("concurrent-{index}"), "buyer");
+        assert_eq!(
+            f.buyer
+                .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+                .await
+                .unwrap()
+                .decision,
+            Decision::Abstain
+        );
+        assert_eq!(f.seller.gate(&event).unwrap().decision, Decision::Allow);
+        let (_, mut replies) = f.seller.replenish(&event).await.unwrap().unwrap();
+        if index + 1 < super::MAX_CONCURRENT_UNPAID_PER_PEER {
+            let paid = f
+                .buyer
+                .channel("seller", replies.remove(0))
+                .await
+                .unwrap()
+                .remove(0);
+            let ready = f.seller.channel("buyer", paid).await.unwrap().remove(0);
+            f.buyer.channel("seller", ready).await.unwrap();
+        } else {
+            // Once at the concurrency cap, replenish must NOT issue an
+            // unusable ticket that would desync the buyer at `gate`.
+            assert!(
+                replies.is_empty(),
+                "replenish must pause once concurrent unpaid exposure hits cap"
+            );
+        }
+    }
+    assert!(
+        f.seller
+            .channel("buyer", Message::Quote)
+            .await
+            .unwrap()
+            .is_empty(),
+        "quote must also pause while at concurrent unpaid exposure cap"
+    );
+
+    // Finish and settle one in-flight request: confirming its Paid refills a
+    // warm ticket so the buyer can dispatch the next request cleanly.
+    let (_, bill) = f
+        .seller
+        .terminal(&terminal(
+            "concurrent-0",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let paid = f.buyer.channel("seller", bill).await.unwrap().remove(0);
+    let mut refill = f.seller.channel("buyer", paid).await.unwrap();
+    assert_eq!(refill.len(), 1);
+    let paid_refill = f
+        .buyer
+        .channel("seller", refill.remove(0))
+        .await
+        .unwrap()
+        .remove(0);
+    let ready = f
+        .seller
+        .channel("buyer", paid_refill)
+        .await
+        .unwrap()
+        .remove(0);
+    f.buyer.channel("seller", ready).await.unwrap();
+    assert_eq!(
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert_eq!(
+        f.seller
+            .gate(&gate("concurrent-after", "buyer"))
+            .unwrap()
+            .decision,
+        Decision::Allow
+    );
+}
+
+#[tokio::test]
+async fn inflight_exchange_is_released_even_when_terminal_errors() {
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    let event = gate("err-ex", "buyer");
+    assert_eq!(f.seller.gate(&event).unwrap().decision, Decision::Allow);
+    assert_eq!(f.seller.inflight_exchange_count("buyer"), 1);
+    // Abandon the request directly so `terminal`'s `serve_settle` returns an
+    // error, verifying the drop guard still releases `inflight_exchanges`.
+    f.seller.service.serve_abandon(&id).unwrap();
+    assert!(
+        f.seller
+            .terminal(&terminal(
+                "err-ex",
+                json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+            ))
+            .await
+            .is_err()
+    );
+    assert_eq!(f.seller.inflight_exchange_count("buyer"), 0);
+}
+
+#[tokio::test]
+async fn paid_for_discarded_ticket_does_not_wait_and_paid_refresh_is_paced() {
+    let f = Fixture::new();
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms,
+        invoice: Some(inv),
+    } = admission
+    else {
+        panic!("expected cold admission");
+    };
+    f.seller
+        .channel(
+            "buyer",
+            Message::DepositFailed {
+                id: terms.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    // Even if lookup would hang forever, Paid for a discarded ticket returns
+    // immediately instead of parking a worker for 60 s.
+    *f.network.slow_lookup.lock().unwrap() = Some(inv.payment_hash);
+    let started = std::time::Instant::now();
+    let replies = f
+        .seller
+        .channel("buyer", Message::Paid { id: terms.id })
+        .await
+        .unwrap();
+    assert!(replies.is_empty());
+    assert!(started.elapsed() < std::time::Duration::from_millis(50));
 }
