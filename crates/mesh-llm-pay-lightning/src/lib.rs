@@ -1181,9 +1181,9 @@ impl Engine {
             return Ok(OpenAiExchangeDecision::default());
         }
         let model = event["model"].as_str().context("model missing")?;
-        if !self.service.ledger.pricing()?.contains_key(model) {
+        let Some(pricing) = self.service.ledger.pricing()?.remove(model) else {
             return Ok(OpenAiExchangeDecision::default());
-        }
+        };
         let peer = event["requested_by_node_id"].as_str();
         let exchange = event["exchange_id"]
             .as_str()
@@ -1201,7 +1201,7 @@ impl Engine {
         }
 
         Ok(OpenAiExchangeDecision { decision: Decision::Deny, status: Some(402),
-            response_headers: vec![(self.header.clone(), json!({"channel": CHANNEL, "model": model, "pricing": self.service.ledger.pricing()?[model]}).to_string())], ..Default::default() })
+            response_headers: vec![(self.header.clone(), json!({"channel": CHANNEL, "model": model, "pricing": pricing}).to_string())], ..Default::default() })
     }
     /// Seller: name the admission just consumed by `exchange` for lifecycle
     /// observers, with the public terms it was quoted under.

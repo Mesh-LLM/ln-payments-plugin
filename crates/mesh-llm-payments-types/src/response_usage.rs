@@ -84,7 +84,11 @@ impl ResponseUsage {
             });
             self.streaming = response.headers.iter().any(|header| {
                 header.name.eq_ignore_ascii_case("content-type")
-                    && header.value.starts_with(b"text/event-stream")
+                    && header
+                        .value
+                        .trim_ascii_start()
+                        .get(..b"text/event-stream".len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"text/event-stream"))
             });
             self.buffer.drain(..offset);
             self.headers_done = true;
@@ -393,5 +397,22 @@ mod tests {
         );
         oversized.finish();
         assert_eq!(oversized.evidence(), ResponseEvidence::Missing);
+    }
+
+    #[test]
+    fn mixed_case_sse_content_type_is_recognized() {
+        let mut usage = ResponseUsage::default();
+        usage.observe(
+            b"HTTP/1.1 200 OK\r\nContent-Type: Text/Event-Stream; charset=utf-8\r\n\r\ndata: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":null}}}\n\ndata: [DONE]\n\n",
+        );
+        usage.finish();
+        assert_eq!(
+            usage.evidence(),
+            ResponseEvidence::Reported(MeteredUsage {
+                prompt_tokens: 3,
+                completion_tokens: 7,
+                cached_tokens: 0,
+            })
+        );
     }
 }

@@ -492,12 +492,12 @@ impl Ledger {
             .map(|j| serde_json::from_str(&j))
             .transpose()?
             .unwrap_or_default();
+        let manual_send = terms.model == "wallet-send" && terms.peer == "wallet-send";
         ensure!(
-            policy.mode == ApprovalMode::Automatic
-                || terms.model == "wallet-send" && terms.peer == "wallet-send",
+            policy.mode == ApprovalMode::Automatic || manual_send,
             "paid inference is disabled by free-only policy"
         );
-        if policy.mode == ApprovalMode::Automatic {
+        if policy.mode == ApprovalMode::Automatic && !manual_send {
             policy.validate()?;
             // No reservation: approval only needs recorded budget left today.
             // Already-approved work settles even if concurrent work overshoots.
