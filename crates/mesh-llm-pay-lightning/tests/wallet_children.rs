@@ -62,6 +62,8 @@ async fn distinct_wallet_children_settle_the_common_payment_protocol() {
     let network = root.path().join("network");
     let seller = engine(&root.path().join("seller"), &network, "wallet-alpha", false).await;
     let buyer = engine(&root.path().join("buyer"), &network, "wallet-beta", true).await;
+    // A request for "model" selected the seller: the buyer pays only for models it asked for.
+    buyer.peer_up_for("seller", Some("model")).await.unwrap();
     let admission = seller
         .channel("buyer", Message::Quote)
         .await

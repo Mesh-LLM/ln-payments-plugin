@@ -133,6 +133,24 @@ still settle and is never paid twice, and a ready or consumed ticket is never
 dropped. Without this, a single failed cold deposit left the seller quoting the
 same dead invoice until restart.
 
+Prepared tickets are per model. The buyer's `Hello` is its whole current scope:
+only the models it has asked this seller for since it connected
+(the model of the request that selected it; a recovered request does not widen it, since one the seller never admits would be paid again on every restart; configured `buy_prices` are ceilings and never widen it). The
+seller adds each `Hello` to the scope it remembers for that peer (until it
+restarts or the peer disconnects, capped at 64 models per peer with the newest kept; a `Hello` is read for at most 64 names of at most 256 bytes each; Hellos can arrive out of order) and quotes a deposit only
+for the priced models in it, then refills only the model a request consumed.
+Every buyer `Quote` is preceded by its `Hello`, so a seller that lost the scope
+(restart, or eviction of the least recently used of 1,024 peers, one peer at a time) learns it again. A
+priced model that is absent from the `Hello`, such as one the seller prices but
+does not serve, costs the payer nothing. The buyer also pays only an admission for a model in its own scope, so a seller that quotes more (a `Quote` that overtook its `Hello`, or an older seller) is not paid for the extra models. A buyer whose `Hello` names no model
+(an older plugin with no configured ceilings) is quoted every priced model, so it still
+pays a deposit per priced model until it upgrades; an older plugin whose `Hello` lists its
+configured `buy_prices` models is quoted only those. A `Hello` whose names were all
+dropped (too long) narrows that peer's scope to nothing, or leaves it as it was when it
+already had one. A new buyer with no selected model sends no `Hello`
+or `Quote`, because an empty `Hello` would ask for every priced model; a request it
+already has can still be recovered with `Recover`.
+
 `Recover { id }` lets a payer refetch the settlement of a request after a
 disconnect or restart. It never re-dispatches: a request still in progress is
 answered `Pending`, an abandoned one with a null-usage `Settlement` and
