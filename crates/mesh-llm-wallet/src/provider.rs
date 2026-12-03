@@ -106,6 +106,14 @@ impl std::fmt::Debug for Transaction {
     }
 }
 
+/// An on-chain send the wallet accepted. It may still be unconfirmed.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OnchainPayment {
+    /// The transaction ID, when the wallet reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub txid: Option<String>,
+}
+
 impl Transaction {
     /// Receiver-side evidence that the HTLC arrived and the node is claiming
     /// it. Advisory only: it is a transient state and may be missed entirely.
@@ -180,6 +188,32 @@ pub trait WalletProvider: Send + Sync {
     /// original `wallet.v1` contract.
     fn features(&self) -> crate::contract::WalletFeatures {
         crate::contract::WalletFeatures::default()
+    }
+
+    /// An unused address this wallet receives on-chain funds to. Implemented by
+    /// wallets that report `WalletFeatures::onchain`.
+    async fn onchain_address(&self) -> Result<String> {
+        anyhow::bail!("this wallet does not support on-chain payments")
+    }
+
+    /// Send `amount_sat` to `address` on-chain, paying the network fee on top
+    /// at a rate the wallet picks. A repeated `payment_id` must return the
+    /// existing payment rather than pay again, even if `address` or
+    /// `amount_sat` differ, and also while the first call is still running.
+    /// `NotSubmitted` guarantees nothing was broadcast; every other error
+    /// leaves the outcome uncertain. A repeat of a payment that provably never
+    /// broadcast should refuse as `NotSubmitted`, so the caller can release
+    /// what it reserved.
+    async fn pay_onchain(
+        &self,
+        payment_id: &str,
+        address: &str,
+        amount_sat: u64,
+    ) -> Result<OnchainPayment, PayError> {
+        let _ = (payment_id, address, amount_sat);
+        Err(PayError::NotSubmitted(anyhow::anyhow!(
+            "this wallet does not support on-chain payments"
+        )))
     }
 }
 

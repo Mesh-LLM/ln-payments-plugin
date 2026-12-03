@@ -39,6 +39,11 @@ pub mod ops {
     pub const WAIT_FOR_PAYMENT: &str = "wallet_wait_for_payment";
     /// Long-poll until receiver-side arrival evidence or a terminal state.
     pub const WAIT_FOR_ARRIVAL: &str = "wallet_wait_for_arrival";
+    /// An unused on-chain receive address. Optional: served only by wallets
+    /// reporting [`super::WalletFeatures::onchain`].
+    pub const ONCHAIN_ADDRESS: &str = "wallet_onchain_address";
+    /// Send bitcoin on-chain. Optional, like [`ONCHAIN_ADDRESS`].
+    pub const PAY_ONCHAIN: &str = "wallet_pay_onchain";
 }
 
 /// Stable identity of a specific wallet instance.
@@ -85,6 +90,10 @@ pub struct WalletFeatures {
     /// Whether `wallet_create_invoice` accepts `amount_msat: None`.
     #[serde(default = "default_amountless_invoices")]
     pub amountless_invoices: bool,
+    /// Whether the wallet serves `wallet_onchain_address` and
+    /// `wallet_pay_onchain`.
+    #[serde(default)]
+    pub onchain: bool,
 }
 
 impl Default for WalletFeatures {
@@ -93,6 +102,7 @@ impl Default for WalletFeatures {
     fn default() -> Self {
         Self {
             amountless_invoices: default_amountless_invoices(),
+            onchain: false,
         }
     }
 }
@@ -136,6 +146,45 @@ pub struct PaymentHashRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OnchainAddressResponse {
+    pub address: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "plugin-server", derive(schemars::JsonSchema))]
+pub struct PayOnchainRequest {
+    /// 32 bytes as lowercase hex. Repeating an ID returns the existing payment instead of
+    /// paying again, so the caller can retry an uncertain outcome; a retry
+    /// must keep `address` and `amount_sat`, which are not checked again.
+    pub payment_id: String,
+    pub address: String,
+    /// Sent to `address`; the network fee, at a rate the wallet picks, is
+    /// paid on top.
+    pub amount_sat: u64,
+}
+
+impl PayOnchainRequest {
+    /// Refuses a malformed request as invalid, which callers read as not
+    /// submitted. The address is left to the wallet, which knows its network.
+    pub fn validate(&self) -> Result<(), WalletError> {
+        if self.payment_id.len() != 64
+            || !self
+                .payment_id
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(WalletError::invalid(
+                "payment ID must be 32 bytes of lowercase hex",
+            ));
+        }
+        if self.amount_sat == 0 {
+            return Err(WalletError::invalid("on-chain amount must be positive"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LookupResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction: Option<Transaction>,
@@ -146,8 +195,9 @@ pub struct LookupResponse {
 /// across the IPC boundary.
 ///
 /// **Contract requirement for plugin authors:** `NotOpen`, `InvalidRequest`
-/// and `NotSubmitted` may only be returned from `wallet_pay` if the plugin
-/// can guarantee no payment was handed to the network. Once a payment may
+/// and `NotSubmitted` may only be returned from `wallet_pay` or
+/// `wallet_pay_onchain` if the plugin can guarantee no payment was handed to
+/// the network. Once a payment may
 /// have been submitted, every failure must be `Uncertain` (or `Failed`,
 /// which the host treats identically). Getting this wrong lets the host
 /// release a reservation for a payment that later settles.
@@ -269,6 +319,27 @@ mod tests {
         .unwrap();
         assert_eq!(response.features, WalletFeatures::default());
         assert!(response.features.amountless_invoices);
+    }
+
+    #[test]
+    fn malformed_on_chain_requests_are_invalid() {
+        let request = |payment_id: &str, amount_sat| PayOnchainRequest {
+            payment_id: payment_id.into(),
+            address: "bc1qexample".into(),
+            amount_sat,
+        };
+        assert!(request(&"0a".repeat(32), 1000).validate().is_ok());
+        for bad in [
+            request("0a", 1000),
+            request(&"0A".repeat(32), 1000),
+            request(&"zz".repeat(32), 1000),
+            request(&"0a".repeat(32), 0),
+        ] {
+            assert_eq!(
+                bad.validate().unwrap_err().kind,
+                WalletErrorKind::InvalidRequest
+            );
+        }
     }
 
     #[test]

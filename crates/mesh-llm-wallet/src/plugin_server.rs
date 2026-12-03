@@ -19,8 +19,9 @@ use tokio::sync::Mutex;
 
 use crate::backend::{OpenedWallet, WalletBackend};
 use crate::contract::{
-    CAPABILITY, CreateInvoiceRequest, Empty, LookupResponse, OpenRequest, OpenResponse, PayRequest,
-    PaymentHashRequest, TransactionsRequest, WalletError, WalletFeatures, WalletIdentity, ops,
+    CAPABILITY, CreateInvoiceRequest, Empty, LookupResponse, OnchainAddressResponse, OpenRequest,
+    OpenResponse, PayOnchainRequest, PayRequest, PaymentHashRequest, TransactionsRequest,
+    WalletError, WalletFeatures, WalletIdentity, ops,
 };
 use crate::provider::WalletProvider;
 
@@ -255,6 +256,34 @@ pub fn wallet_operation_router<B: WalletBackend>(server: &Arc<WalletServer<B>>) 
                 .map_err(provider_failed)
         },
     );
+    add_op(
+        &mut router,
+        server,
+        ops::ONCHAIN_ADDRESS,
+        "An unused on-chain receive address.",
+        |s, _req: Empty| async move {
+            s.provider()
+                .await?
+                .onchain_address()
+                .await
+                .map(|address| OnchainAddressResponse { address })
+                .map_err(provider_failed)
+        },
+    );
+    add_op(
+        &mut router,
+        server,
+        ops::PAY_ONCHAIN,
+        "Send bitcoin on-chain; a repeated payment ID returns the existing payment.",
+        |s, req: PayOnchainRequest| async move {
+            req.validate()?;
+            s.provider()
+                .await?
+                .pay_onchain(&req.payment_id, &req.address, req.amount_sat)
+                .await
+                .map_err(WalletError::from)
+        },
+    );
 
     router
 }
@@ -367,6 +396,7 @@ mod tests {
                 created,
                 features: WalletFeatures {
                     amountless_invoices: false,
+                    onchain: false,
                 },
             })
         }
