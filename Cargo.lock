@@ -1671,29 +1671,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "mesh-llm-config"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=8d03dea45#8d03dea4555cbb1ac7cdfce7b9fe1a284f55fb76"
-dependencies = [
- "anyhow",
- "dirs",
- "libc",
- "mesh-llm-types",
- "semver",
- "serde",
- "serde_json",
- "skippy-native-runtime",
- "skippy-protocol",
- "toml",
- "toml_edit",
- "url",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "mesh-llm-events"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=8d03dea45#8d03dea4555cbb1ac7cdfce7b9fe1a284f55fb76"
+version = "0.81.0-rc.1"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=5cbd8ac09d944afe5f6098444c6c4d17e1aac293#5cbd8ac09d944afe5f6098444c6c4d17e1aac293"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1701,6 +1681,7 @@ dependencies = [
  "crossterm",
  "libc",
  "ratatui",
+ "same-file",
  "serde",
  "serde_json",
  "skippy-events",
@@ -1771,12 +1752,12 @@ dependencies = [
 
 [[package]]
 name = "mesh-llm-plugin"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=8d03dea45#8d03dea4555cbb1ac7cdfce7b9fe1a284f55fb76"
+version = "0.81.0-rc.1"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=5cbd8ac09d944afe5f6098444c6c4d17e1aac293#5cbd8ac09d944afe5f6098444c6c4d17e1aac293"
 dependencies = [
  "anyhow",
  "async-trait",
- "mesh-llm-config",
+ "mesh-llm-plugin-config",
  "prost",
  "prost-build",
  "protoc-bin-vendored",
@@ -1788,15 +1769,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-llm-plugin-config"
+version = "0.81.0-rc.1"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=5cbd8ac09d944afe5f6098444c6c4d17e1aac293#5cbd8ac09d944afe5f6098444c6c4d17e1aac293"
+dependencies = [
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "mesh-llm-plugin-manager"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=8d03dea45#8d03dea4555cbb1ac7cdfce7b9fe1a284f55fb76"
+version = "0.81.0-rc.1"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=5cbd8ac09d944afe5f6098444c6c4d17e1aac293#5cbd8ac09d944afe5f6098444c6c4d17e1aac293"
 dependencies = [
  "anyhow",
  "dirs",
  "flate2",
  "futures-util",
  "hex",
+ "libc",
  "mesh-llm-skills",
  "reqwest",
  "serde",
@@ -1805,30 +1796,19 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
 [[package]]
 name = "mesh-llm-skills"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=8d03dea45#8d03dea4555cbb1ac7cdfce7b9fe1a284f55fb76"
+version = "0.81.0-rc.1"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=5cbd8ac09d944afe5f6098444c6c4d17e1aac293#5cbd8ac09d944afe5f6098444c6c4d17e1aac293"
 dependencies = [
  "anyhow",
  "dirs",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "mesh-llm-types"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=8d03dea45#8d03dea4555cbb1ac7cdfce7b9fe1a284f55fb76"
-dependencies = [
- "hex",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "skippy-model-artifact",
 ]
 
 [[package]]
@@ -3131,63 +3111,12 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skippy-events"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=8d03dea45#8d03dea4555cbb1ac7cdfce7b9fe1a284f55fb76"
+version = "0.80.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "012779c644581ea0616d16f6322370457525b6790faff868ed36e172f4be03cc"
 dependencies = [
  "serde",
  "uuid",
-]
-
-[[package]]
-name = "skippy-model-artifact"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=8d03dea45#8d03dea4555cbb1ac7cdfce7b9fe1a284f55fb76"
-dependencies = [
- "anyhow",
- "async-trait",
- "serde",
- "serde_json",
- "skippy-model-ref",
-]
-
-[[package]]
-name = "skippy-model-ref"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=8d03dea45#8d03dea4555cbb1ac7cdfce7b9fe1a284f55fb76"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "skippy-native-runtime"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=8d03dea45#8d03dea4555cbb1ac7cdfce7b9fe1a284f55fb76"
-dependencies = [
- "anyhow",
- "hex",
- "serde",
- "serde_json",
- "sha2 0.11.1",
-]
-
-[[package]]
-name = "skippy-protocol"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=8d03dea45#8d03dea4555cbb1ac7cdfce7b9fe1a284f55fb76"
-dependencies = [
- "prost",
- "prost-build",
- "protoc-bin-vendored",
- "serde",
- "skippy-tokenizer",
-]
-
-[[package]]
-name = "skippy-tokenizer"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=8d03dea45#8d03dea4555cbb1ac7cdfce7b9fe1a284f55fb76"
-dependencies = [
- "serde",
 ]
 
 [[package]]
@@ -3607,19 +3536,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b86d767906c6c42421dcba507eb9d203e779497710a47782a224bb871653053"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "toml_edit"
-version = "0.25.17+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3641d5bbb5349a79e1020a242d251efbc546ad8048d133958323ce9c40a9c9c"
-dependencies = [
- "indexmap",
- "toml_datetime",
- "toml_parser",
- "toml_writer",
- "winnow",
 ]
 
 [[package]]
@@ -4222,9 +4138,6 @@ name = "winnow"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "wit-bindgen"

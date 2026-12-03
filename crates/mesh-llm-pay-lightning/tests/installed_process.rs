@@ -26,7 +26,6 @@ fn install(root: &Path) -> PathBuf {
         .unwrap();
     tar.into_inner().unwrap().finish().unwrap();
     let options = PluginInstallOptions {
-        bundled_plugins_dir: None,
         store_root: root.join("store"),
         install_root: root.join("installed"),
         catalog_url: "http://unused.invalid".into(),
