@@ -14,7 +14,9 @@ Both buyer and seller need `pay-lightning` and a compatible wallet plugin.
 ## Install
 
 Requires mesh-llm with plugin payment support (`b63cea23c` or later;
-v0.78.0 and earlier are not supported).
+v0.78.0 and earlier are not supported). Bitcoin bonds also need peer evidence
+support (`a58a48af7` or later); an older host neither checks nor carries them.
+See [Bitcoin bonds](crates/mesh-llm-pay-lightning/README.md#bitcoin-bonds).
 
 Install `pay-lightning` with **one** wallet provider:
 

@@ -137,6 +137,14 @@ after the host's binding deadline; that does not retry a payment. One outstandin
 ticket per buyer/model is supported; restart abandons interrupted work and drops
 unconsumed tickets rather than replaying inference.
 
+## Bitcoin bonds
+
+`pay-lightning` is the node's peer evidence verifier (namespace `bitcoin.bond.v1`, requires a mesh-llm host with `peer_evidence.v1`). On such a host a buyer relays, lists and routes inference only to sellers with a Bitcoin bond it accepts; pure clients need none. A buyer does not route to a seller without one, even when the two are directly connected.
+
+A bond is a Taproot output that only the seller's bond key can spend, and only after a CLTV lock (Unix time). Its internal key is the BIP 341 unspendable point tweaked by a hash of the node key, so one bond backs exactly one node, in any mesh. The seller publishes the transaction that paid the bond, which output is the bond, and its block header and merkle branch in the merkleblock format of Bitcoin Core's `gettxoutproof` (BIP 37), which `verifytxoutproof` checks too. A buyer checks them without any chain access: the output script, the amount, the lock period from the block's time to the lock, and the header's proof of work (on mainnet, against a minimum difficulty). A proof stays accepted after its lock passes, even once the bond is spent: it shows the amount was locked for the period, so each identity costs that once.
+
+The buyer's requirement is set in the config file under `bond.providers`, and `bond.network` names the Bitcoin network: `bitcoin` by default, or `testnet`, `testnet4`, `signet` or `regtest`. The default is at least 50,000 sat locked for at least 30 days; the lock period required must be between a day and five years less a day. A config file leaves out the bond settings until they are set, so their defaults come from the plugin. Mesh always filters while this plugin runs: a requirement can be lowered, but not turned off.
+
 ## Offline development and evidence boundaries
 
 Run `just check`, `just test`, `just build`, `just package` from the repository

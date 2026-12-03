@@ -64,6 +64,10 @@ pub(crate) fn manifest(header: &str) -> mesh_llm_plugin::proto::PluginManifest {
                 )),
         )
         .item(hook)
+        .item(mesh_llm_plugin::peer_evidence::peer_evidence_verifier(
+            crate::bond::NAMESPACE,
+            crate::bond::VERIFIER_HANDLER,
+        ))
         .item(mesh_channel(CHANNEL))
         .item(mesh_llm_plugin::local_channel(crate::lifecycle::CHANNEL))
         .operation_binding(mesh_llm_plugin::operation_binding(
@@ -92,12 +96,18 @@ pub(crate) fn manifest(header: &str) -> mesh_llm_plugin::proto::PluginManifest {
             CONTROL_OPERATION,
             CONTROL_DESCRIPTION,
         ))
+        .item(mesh_llm_plugin::operation::<
+            mesh_llm_plugin::peer_evidence::PeerEvidenceVerificationRequest,
+        >(
+            crate::bond::VERIFIER_HANDLER, VERIFIER_DESCRIPTION
+        ))
         .build()
 }
 
 const CONTROL_OPERATION: &str = "control";
 const CONTROL_DESCRIPTION: &str =
     "Run one local operator command (balance, fund, send, policy, pricing, …).";
+const VERIFIER_DESCRIPTION: &str = "Verify a provider's Bitcoin bond";
 
 /// Turns the host's handshake settings into the wallet adapter and config.
 type Setup = Box<
@@ -109,6 +119,7 @@ type Setup = Box<
         )> + Send,
 >;
 type EngineSlot = Arc<std::sync::OnceLock<Arc<Engine>>>;
+type VerifierSlot = Arc<std::sync::OnceLock<crate::bond::Config>>;
 
 /// What `run_bound` needs from the operator's settings.
 pub struct BoundSettings {
@@ -208,6 +219,7 @@ type Prepared = (
 fn prepare(
     setup: &std::sync::Mutex<Option<Setup>>,
     settings_json: &str,
+    verifier: &VerifierSlot,
 ) -> mesh_llm_plugin::PluginResult<Prepared> {
     let result: Result<Prepared> = (|| {
         let setup = setup
@@ -217,6 +229,8 @@ fn prepare(
             .context("pay-lightning initialized twice")?;
         let (factory, config) = setup(settings_json)?;
         config.validate()?;
+        // Bonds are checked from configuration alone, before state opens.
+        let _ = verifier.set(config.bond.clone());
         Ok((factory, config))
     })();
     result.map_err(|error| {
@@ -277,7 +291,8 @@ async fn run_with_setup(
     let prepared = Arc::new(std::sync::Mutex::new(None));
 
     let metadata = payment_metadata(&name, version, manifest);
-    let operations = control_operations(slot.clone());
+    let verifier: VerifierSlot = Default::default();
+    let operations = control_operations(slot.clone(), verifier.clone());
     let messages = slot.clone();
     let dispatcher = ChannelDispatcher::new(
         MAX_DETACHED_CHANNEL_TASKS,
@@ -293,8 +308,9 @@ async fn run_with_setup(
         .on_initialize(move |request, _context| {
             let setup = setup.clone();
             let prepared = initialize.clone();
+            let verifier = verifier.clone();
             Box::pin(async move {
-                let ready = prepare(&setup, &request.settings_json)?;
+                let ready = prepare(&setup, &request.settings_json, &verifier)?;
                 *prepared
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ready);
@@ -775,9 +791,27 @@ fn record_error(error: &anyhow::Error) {
 
 /// The operator surface `mesh-llm wallet …` forwards to: one published
 /// operation taking a `ControlCommand`. Peers never reach it; the host only
-/// dispatches published operations from its local API.
-fn control_operations(slot: EngineSlot) -> mesh_llm_plugin::OperationRouter {
+/// dispatches published operations from its local API. Beside it, the
+/// host's bond verifier.
+fn control_operations(
+    slot: EngineSlot,
+    verifier: VerifierSlot,
+) -> mesh_llm_plugin::OperationRouter {
     let mut operations = mesh_llm_plugin::OperationRouter::new();
+    operations.add_raw(
+        mesh_llm_plugin::json_schema_operation::<
+            mesh_llm_plugin::peer_evidence::PeerEvidenceVerificationRequest,
+        >(crate::bond::VERIFIER_HANDLER, VERIFIER_DESCRIPTION),
+        move |request, _context| {
+            let verifier = verifier.clone();
+            Box::pin(async move {
+                let input: mesh_llm_plugin::peer_evidence::PeerEvidenceVerificationRequest =
+                    request.arguments()?;
+                let verifier = verifier.get().context("pay-lightning is not initialized")?;
+                mesh_llm_plugin::structured_tool_result(verifier.verify_peer(&input))
+            })
+        },
+    );
     operations.add_raw(
         mesh_llm_plugin::operation_with_schema(
             CONTROL_OPERATION,
@@ -958,15 +992,20 @@ mod tests {
     #[test]
     fn manifest_requests_only_required_gate_metadata_and_channel() {
         let manifest = manifest("x-plugin-7061792d6c696768746e696e67-pay-terms");
-        // Only the operator control surface is published; peers never reach it.
+        // The operator control surface and the host's bond verifier are
+        // published; peers reach neither.
         assert_eq!(
             manifest
                 .operations
                 .iter()
                 .map(|operation| operation.name.as_str())
                 .collect::<Vec<_>>(),
-            vec![CONTROL_OPERATION]
+            vec![CONTROL_OPERATION, crate::bond::VERIFIER_HANDLER]
         );
+        let verifier = mesh_llm_plugin::peer_evidence::validate_manifest(&manifest)
+            .unwrap()
+            .unwrap();
+        assert_eq!(verifier.namespace, crate::bond::NAMESPACE);
         // The ceiling settings only display the default: the stored policy is
         // the one source, so no setting can be ignored after a restart.
         let settings = &manifest.config_schema.as_ref().unwrap().settings;

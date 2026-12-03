@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Credit-first plugin protocol. A prepared admission is single-use and owner-bound.
+pub mod bond;
 mod connections;
 pub mod diagnostics;
 pub mod lifecycle;
