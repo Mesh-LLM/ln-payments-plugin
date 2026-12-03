@@ -26,6 +26,7 @@ rmcp = { version = "3", features = ["server"] }
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 tempfile = "3"
 
@@ -39,7 +40,7 @@ required-features = ["offline-mock"]
 
 [dependencies.bitcoin]
 version = "0.32"
-features = ["secp-recovery", "serde"]
+features = ["secp-recovery", "serde", "rand-std"]
 
 [dependencies.lightning-invoice]
 version = "0.35.0-rc1"

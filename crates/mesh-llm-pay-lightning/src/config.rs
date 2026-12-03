@@ -26,7 +26,7 @@ pub struct Config {
     pub error_log: Option<PathBuf>,
     #[serde(default)]
     pub timing_log: Option<PathBuf>,
-    /// Bitcoin bonds: what other providers need.
+    /// Bitcoin bonds: what other providers need, and this node's own.
     /// Left out of the file until set, so its defaults come from the code.
     #[serde(default, skip_serializing_if = "crate::bond::Config::is_default")]
     pub bond: crate::bond::Config,

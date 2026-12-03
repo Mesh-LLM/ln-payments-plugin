@@ -21,6 +21,8 @@ pub(crate) fn manifest(header: &str) -> mesh_llm_plugin::proto::PluginManifest {
     hook.admission = true;
     hook.headers = vec![header.into()];
     hook.deadline_ms = 30_000;
+    // The node key a bond is bound to.
+    hook.read_identity_bundle = true;
     use mesh_llm_plugin::{
         config_boolean, config_integer, config_path, config_schema, config_setting, config_string,
     };
@@ -106,7 +108,7 @@ pub(crate) fn manifest(header: &str) -> mesh_llm_plugin::proto::PluginManifest {
 
 const CONTROL_OPERATION: &str = "control";
 const CONTROL_DESCRIPTION: &str =
-    "Run one local operator command (balance, fund, send, policy, pricing, …).";
+    "Run one local operator command (balance, fund, send, policy, pricing, bonds, …).";
 const VERIFIER_DESCRIPTION: &str = "Verify a provider's Bitcoin bond";
 
 /// Turns the host's handshake settings into the wallet adapter and config.
@@ -178,6 +180,7 @@ fn build_engine(
     let mut engine = Engine::new(service, namespace, config.cap_msat, &config.data_dir)?;
     engine.buying = config.buy_prices;
     engine.buy_peers = config.buy_peers;
+    engine.bonds = Arc::new(crate::bond::Bonds::new(config.bond, &config.data_dir)?);
     Ok(Arc::new(engine))
 }
 
@@ -263,9 +266,24 @@ async fn start(
         let _ = wallet_context.set(context.owned());
     }
     engine.lifecycle.attach(context.owned());
-    engine.start().await?;
-    observe_receipts(Arc::downgrade(&engine), Some(context.owned()));
-    reconcile_buyer_loop(Arc::downgrade(&engine), Some(context.owned()));
+    // Bonds need no wallet, so a wallet that fails to open below leaves them
+    // running; they read the node's identity from the host themselves.
+    // Attached first, so the first tick already publishes to the host.
+    engine.bonds.attach(context.owned());
+    engine.bonds.run();
+    // Opening the wallet may wait up to 90 s for its plugin, and the host
+    // serves this plugin no request meanwhile; bonds need no wallet, so it
+    // opens in the background and they answer at once.
+    let (receipts, buyer) = (context.owned(), context.owned());
+    tokio::spawn(async move {
+        // A wallet that fails to open here opens on first use, so receipts
+        // and buyer charges are watched all the same.
+        if let Err(error) = engine.start().await {
+            crate::diagnostics::record_error(&error);
+        }
+        observe_receipts(Arc::downgrade(&engine), Some(receipts));
+        reconcile_buyer_loop(Arc::downgrade(&engine), Some(buyer));
+    });
     Ok(())
 }
 
@@ -790,9 +808,9 @@ fn record_error(error: &anyhow::Error) {
 }
 
 /// The operator surface `mesh-llm wallet …` forwards to: one published
-/// operation taking a `ControlCommand`. Peers never reach it; the host only
-/// dispatches published operations from its local API. Beside it, the
-/// host's bond verifier.
+/// operation taking a `ControlCommand` or a bond `Command`. Peers never reach
+/// it; the host only dispatches published operations from its local API.
+/// Beside it, the host's bond verifier.
 fn control_operations(
     slot: EngineSlot,
     verifier: VerifierSlot,
@@ -823,35 +841,57 @@ fn control_operations(
             let mut context = context.owned();
             Box::pin(async move {
                 let engine = engine_of(&slot)?;
-                let command: mesh_llm_payments::control::ControlCommand = request.arguments()?;
-                let pricing_model = match &command {
-                    mesh_llm_payments::control::ControlCommand::SetPricing { model, .. } => {
-                        Some(model.clone())
-                    }
-                    _ => None,
-                };
+                let command: serde_json::Value = request.arguments()?;
                 // Durable settlement continues even if the caller goes away.
-                let control_engine = engine.clone();
-                let result =
-                    tokio::spawn(async move { control_engine.service.control(command).await })
-                        .await
-                        .map_err(|error| anyhow::anyhow!(error))
-                        .and_then(|result| result);
-                if result.is_ok()
-                    && let Some(model) = pricing_model
-                {
-                    let priced = engine.service.ledger.pricing()?.contains_key(&model);
-                    let channels: &[(&str, &[u8])] = if priced { &[(CHANNEL, &[])] } else { &[] };
-                    if let Err(error) = context.require_channels_for_model(&model, channels).await {
-                        return Ok(rmcp::model::CallToolResult::structured_error(
-                            serde_json::json!({
-                                "message": format!(
-                                    "pricing updated, but host channel requirement sync failed: {error:#}"
-                                )
-                            }),
-                        ));
+                let result = if crate::bond::Command::is_bond(&command) {
+                    let command = serde_json::from_value(command).map_err(anyhow::Error::from)?;
+                    let bond_engine = engine.clone();
+                    tokio::spawn(async move {
+                        bond_engine
+                            .bonds
+                            .control(command, &bond_engine.service)
+                            .await
+                    })
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error))
+                    .and_then(|result| result)
+                    // Bond errors explain themselves through their causes.
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+                } else {
+                    let command: mesh_llm_payments::control::ControlCommand =
+                        serde_json::from_value(command).map_err(anyhow::Error::from)?;
+                    let pricing_model = match &command {
+                        mesh_llm_payments::control::ControlCommand::SetPricing { model, .. } => {
+                            Some(model.clone())
+                        }
+                        _ => None,
+                    };
+                    let control_engine = engine.clone();
+                    let result =
+                        tokio::spawn(async move { control_engine.service.control(command).await })
+                            .await
+                            .map_err(|error| anyhow::anyhow!(error))
+                            .and_then(|result| result);
+                    if result.is_ok()
+                        && let Some(model) = pricing_model
+                    {
+                        let priced = engine.service.ledger.pricing()?.contains_key(&model);
+                        let channels: &[(&str, &[u8])] =
+                            if priced { &[(CHANNEL, &[])] } else { &[] };
+                        if let Err(error) =
+                            context.require_channels_for_model(&model, channels).await
+                        {
+                            return Ok(rmcp::model::CallToolResult::structured_error(
+                                serde_json::json!({
+                                    "message": format!(
+                                        "pricing updated, but host channel requirement sync failed: {error:#}"
+                                    )
+                                }),
+                            ));
+                        }
                     }
-                }
+                    result
+                };
                 Ok(match result {
                     Ok(value) => rmcp::model::CallToolResult::structured(value),
                     Err(error) => rmcp::model::CallToolResult::structured_error(
@@ -1023,6 +1063,8 @@ mod tests {
         }
         let hook = manifest.openai_exchange_hook.unwrap();
         assert!(hook.required && hook.admission && hook.metadata);
+        // The node key binds this node's bond.
+        assert!(hook.read_identity_bundle);
         // The buyer's refusal terms travel in this one granted header.
         assert_eq!(
             hook.headers,

@@ -160,6 +160,16 @@ pub fn verify(
     Ok(())
 }
 
+/// How long `evidence`'s bond stays locked after the block that confirmed
+/// it, as buyers measure it.
+pub fn locked_seconds(evidence: &Evidence) -> Result<u64> {
+    Ok(u64::from(
+        evidence
+            .lock
+            .saturating_sub(evidence.merkle_block()?.header.time),
+    ))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

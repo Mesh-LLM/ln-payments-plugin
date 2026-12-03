@@ -9,7 +9,7 @@
 //! valid.
 use anyhow::{Context, Result};
 use bitcoin::{
-    ScriptBuf, XOnlyPublicKey, absolute,
+    OutPoint, ScriptBuf, XOnlyPublicKey, absolute,
     hashes::{Hash, sha256},
     key::Secp256k1,
     opcodes::all::{OP_CHECKSIG, OP_CLTV, OP_DROP},
@@ -74,6 +74,13 @@ fn spend_info(
 pub fn bond_script_pubkey(key: XOnlyPublicKey, lock: u32, node_id: &str) -> Result<ScriptBuf> {
     let (_, info) = spend_info(key, lock, node_id)?;
     Ok(ScriptBuf::new_p2tr_tweaked(info.output_key()))
+}
+
+/// The output being spent.
+#[derive(Clone, Copy, Debug)]
+pub struct Prevout {
+    pub outpoint: OutPoint,
+    pub value_sat: u64,
 }
 
 #[cfg(test)]
