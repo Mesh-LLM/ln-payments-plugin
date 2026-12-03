@@ -19,8 +19,9 @@ use tokio::sync::Mutex;
 
 use crate::backend::{OpenedWallet, WalletBackend};
 use crate::contract::{
-    CAPABILITY, CreateInvoiceRequest, Empty, LookupResponse, OpenRequest, OpenResponse, PayRequest,
-    PaymentHashRequest, TransactionsRequest, WalletError, WalletFeatures, WalletIdentity, ops,
+    CAPABILITY, CreateInvoiceRequest, Empty, LookupResponse, OnchainAddressResponse, OpenRequest,
+    OpenResponse, PayOnchainRequest, PayRequest, PaymentHashRequest, TransactionsRequest,
+    WalletError, WalletFeatures, WalletIdentity, ops,
 };
 use crate::provider::WalletProvider;
 
@@ -255,6 +256,33 @@ pub fn wallet_operation_router<B: WalletBackend>(server: &Arc<WalletServer<B>>) 
                 .map_err(provider_failed)
         },
     );
+    add_op(
+        &mut router,
+        server,
+        ops::ONCHAIN_ADDRESS,
+        "A fresh on-chain receive address.",
+        |s, _req: Empty| async move {
+            s.provider()
+                .await?
+                .onchain_address()
+                .await
+                .map(|address| OnchainAddressResponse { address })
+                .map_err(provider_failed)
+        },
+    );
+    add_op(
+        &mut router,
+        server,
+        ops::PAY_ONCHAIN,
+        "Send bitcoin on-chain; a repeated payment ID returns the existing payment.",
+        |s, req: PayOnchainRequest| async move {
+            s.provider()
+                .await?
+                .pay_onchain(&req.payment_id, &req.address, req.amount_sat)
+                .await
+                .map_err(WalletError::from)
+        },
+    );
 
     router
 }
@@ -367,6 +395,7 @@ mod tests {
                 created,
                 features: WalletFeatures {
                     amountless_invoices: false,
+                    onchain: false,
                 },
             })
         }
@@ -420,6 +449,29 @@ mod tests {
         assert_eq!(other.kind, WalletErrorKind::InvalidRequest);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn on_chain_sends_are_refused_unsubmitted_by_wallets_without_them() {
+        let server = server();
+        let dir = tempfile::tempdir().unwrap();
+        server
+            .open(OpenRequest {
+                directory: dir.path().display().to_string(),
+            })
+            .await
+            .unwrap();
+        let provider = server.provider().await.unwrap();
+        assert!(provider.onchain_address().await.is_err());
+        let error = provider
+            .pay_onchain(&"00".repeat(32), "bc1qexample", 1000)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            WalletError::from(error).kind,
+            WalletErrorKind::NotSubmitted,
+            "a refusal must let the caller release what it reserved"
+        );
     }
 
     #[tokio::test]

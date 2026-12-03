@@ -39,6 +39,11 @@ pub mod ops {
     pub const WAIT_FOR_PAYMENT: &str = "wallet_wait_for_payment";
     /// Long-poll until receiver-side arrival evidence or a terminal state.
     pub const WAIT_FOR_ARRIVAL: &str = "wallet_wait_for_arrival";
+    /// A fresh on-chain receive address. Optional: served only by wallets
+    /// reporting [`super::WalletFeatures::onchain`].
+    pub const ONCHAIN_ADDRESS: &str = "wallet_onchain_address";
+    /// Send bitcoin on-chain. Optional, like [`ONCHAIN_ADDRESS`].
+    pub const PAY_ONCHAIN: &str = "wallet_pay_onchain";
 }
 
 /// Stable identity of a specific wallet instance.
@@ -85,6 +90,10 @@ pub struct WalletFeatures {
     /// Whether `wallet_create_invoice` accepts `amount_msat: None`.
     #[serde(default = "default_amountless_invoices")]
     pub amountless_invoices: bool,
+    /// Whether the wallet serves `wallet_onchain_address` and
+    /// `wallet_pay_onchain`.
+    #[serde(default)]
+    pub onchain: bool,
 }
 
 impl Default for WalletFeatures {
@@ -93,6 +102,7 @@ impl Default for WalletFeatures {
     fn default() -> Self {
         Self {
             amountless_invoices: default_amountless_invoices(),
+            onchain: false,
         }
     }
 }
@@ -133,6 +143,24 @@ pub struct PayRequest {
 #[cfg_attr(feature = "plugin-server", derive(schemars::JsonSchema))]
 pub struct PaymentHashRequest {
     pub payment_hash: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OnchainAddressResponse {
+    pub address: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "plugin-server", derive(schemars::JsonSchema))]
+pub struct PayOnchainRequest {
+    /// 32 bytes, hex. Repeating an ID returns the existing payment instead of
+    /// paying again, so the caller can retry an uncertain outcome; a retry
+    /// must keep `address` and `amount_sat`, which are not checked again.
+    pub payment_id: String,
+    pub address: String,
+    /// Sent to `address`; the network fee, at a rate the wallet picks, is
+    /// paid on top.
+    pub amount_sat: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

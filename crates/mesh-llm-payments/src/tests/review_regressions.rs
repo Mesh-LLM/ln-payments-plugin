@@ -409,6 +409,7 @@ async fn fund_rejects_amountless_when_wallet_declares_no_amountless_support() ->
         fn features(&self) -> mesh_llm_wallet::contract::WalletFeatures {
             mesh_llm_wallet::contract::WalletFeatures {
                 amountless_invoices: false,
+                onchain: false,
             }
         }
     }
