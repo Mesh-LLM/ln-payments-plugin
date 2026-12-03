@@ -334,15 +334,7 @@ impl WalletProvider for BoundWallet {
             },
         )
         .await
-        .map_err(|error| {
-            if let Some(structured) = error.downcast_ref::<WalletCallError>() {
-                structured.0.clone().into_pay_error()
-            } else if error.is::<NotDispatched>() {
-                PayError::NotSubmitted(error)
-            } else {
-                PayError::Uncertain(error)
-            }
-        })
+        .map_err(pay_error)
     }
     async fn lookup(&self, payment_hash: &str) -> Result<Option<Transaction>> {
         let reply: LookupResponse = self
@@ -378,6 +370,18 @@ impl WalletProvider for BoundWallet {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+}
+
+/// Keeps a structured wallet error's "did money possibly move?" answer; a
+/// call the host refused before dispatch submitted nothing.
+fn pay_error(error: anyhow::Error) -> PayError {
+    if let Some(structured) = error.downcast_ref::<WalletCallError>() {
+        structured.0.clone().into_pay_error()
+    } else if error.is::<NotDispatched>() {
+        PayError::NotSubmitted(error)
+    } else {
+        PayError::Uncertain(error)
     }
 }
 
