@@ -126,6 +126,18 @@ fn setup_required(reason: &str) -> bool {
     )
 }
 
+/// Initial backoff before reissuing a fast uncertain long-poll observation.
+const UNCERTAIN_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(250);
+/// Upper bound on backoff between consecutive fast uncertain long-poll retries.
+const UNCERTAIN_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+/// Maximum consecutive fast uncertain long-poll retries before returning an error.
+const MAX_UNCERTAIN_RETRIES: u32 = 12;
+/// Minimum round-trip duration for an `Uncertain` response to be treated as
+/// the host's ~30 s bound-operation deadline rather than a fast transport or
+/// unavailable-wallet error. Healthy long-polls that hit the host deadline
+/// reset the retry counter and reissue immediately.
+const HOST_DEADLINE_RESET_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(15);
+
 struct BoundWallet {
     transport: Arc<dyn BindingTransport>,
     binding: String,
@@ -135,6 +147,8 @@ struct BoundWallet {
     /// Serializes setups. After a provider restart every in-flight call is
     /// refused at once; only one of them should run the setup and pin check.
     open_lock: tokio::sync::Mutex<()>,
+    uncertain_retry_base: std::time::Duration,
+    uncertain_deadline_threshold: std::time::Duration,
 }
 #[derive(Debug)]
 struct NotDispatched(String);
@@ -178,6 +192,8 @@ impl BoundWallet {
             directory: directory.to_owned(),
             handle: std::sync::Mutex::new(handle),
             open_lock: tokio::sync::Mutex::new(()),
+            uncertain_retry_base: UNCERTAIN_RETRY_BASE,
+            uncertain_deadline_threshold: HOST_DEADLINE_RESET_THRESHOLD,
         })
     }
     fn current_handle(&self) -> String {
@@ -201,8 +217,10 @@ impl BoundWallet {
     ) -> Result<R> {
         let input_json = serde_json::to_string(input)?;
         let mut reopened = false;
+        let mut uncertain_retries = 0u32;
         loop {
             let handle = self.current_handle();
+            let call_started = tokio::time::Instant::now();
             let response = self
                 .transport
                 .bound_operation(BoundOperationRequest {
@@ -213,10 +231,30 @@ impl BoundWallet {
                 })
                 .await?;
             match response {
-                // Only long-poll observations are reissued. Never retry money-moving calls.
-                BoundOperationResponse::Uncertain { .. }
+                // Only long-poll observations are reissued. A round trip that
+                // lasted roughly the host's 30 s binding deadline is a healthy
+                // idle wait and reissues immediately; fast uncertain errors
+                // back off exponentially and stop at MAX_UNCERTAIN_RETRIES so
+                // an unavailable wallet cannot spin or flood host RPCs. Never
+                // retry money-moving calls.
+                BoundOperationResponse::Uncertain { reason }
                     if matches!(operation, ops::WAIT_FOR_PAYMENT | ops::WAIT_FOR_ARRIVAL) =>
                 {
+                    if call_started.elapsed() >= self.uncertain_deadline_threshold {
+                        uncertain_retries = 0;
+                        continue;
+                    }
+                    if uncertain_retries >= MAX_UNCERTAIN_RETRIES {
+                        anyhow::bail!(
+                            "uncertain wallet operation after {uncertain_retries} retries: {reason}"
+                        );
+                    }
+                    let delay = self
+                        .uncertain_retry_base
+                        .saturating_mul(1u32 << uncertain_retries.min(5))
+                        .min(UNCERTAIN_RETRY_CAP);
+                    uncertain_retries += 1;
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
                 // The provider restarted and the host refused before dispatching
@@ -373,6 +411,10 @@ mod tests {
         identity_override: Mutex<Option<String>>,
         /// Refuse every handle, including freshly issued ones.
         refuse_handles: std::sync::atomic::AtomicBool,
+        /// Return `Uncertain` for the next N non-setup calls before answering.
+        uncertain_remaining: AtomicU64,
+        /// Optional delay before returning `Uncertain` (simulates host deadline).
+        uncertain_delay: Mutex<Option<std::time::Duration>>,
     }
 
     impl FakeHost {
@@ -440,9 +482,22 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(request.operation.clone());
+            let remaining = self.uncertain_remaining.load(Ordering::SeqCst);
+            if remaining > 0 {
+                self.uncertain_remaining.fetch_sub(1, Ordering::SeqCst);
+                let delay = *self.uncertain_delay.lock().unwrap();
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                return Ok(BoundOperationResponse::Uncertain {
+                    reason: "wallet unavailable".into(),
+                });
+            }
             let output = match request.operation.as_str() {
                 ops::BALANCE => json!({"spendable_msat": 5000}),
-                ops::PAY => serde_json::to_value(Self::transaction()).unwrap(),
+                ops::PAY | ops::WAIT_FOR_PAYMENT | ops::WAIT_FOR_ARRIVAL => {
+                    serde_json::to_value(Self::transaction()).unwrap()
+                }
                 other => panic!("unexpected operation {other}"),
             };
             Ok(BoundOperationResponse::Responded {
@@ -542,5 +597,46 @@ mod tests {
         // The stale handle is kept, so later calls fail the same way instead
         // of using the rejected wallet.
         assert_eq!(wallet.current_handle(), "handle-0");
+    }
+
+    #[tokio::test]
+    async fn uncertain_long_poll_backs_off_and_recovers_or_stops_at_retry_bound() {
+        let host = Arc::new(FakeHost::default());
+        let (mut wallet, _directory) = opened(&host).await;
+        wallet.uncertain_retry_base = std::time::Duration::from_millis(2);
+
+        // Transient uncertain responses recover after backing off.
+        host.uncertain_remaining.store(3, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let tx = wallet.wait_for_payment("hash-1").await.unwrap();
+        assert_eq!(tx.status, PaymentStatus::Succeeded);
+        assert_eq!(host.dispatched().len(), 4);
+        // Backoff: 2ms + 4ms + 8ms = 14ms minimum.
+        assert!(started.elapsed() >= std::time::Duration::from_millis(10));
+
+        // Persistent uncertain responses terminate at MAX_UNCERTAIN_RETRIES
+        // instead of spinning indefinitely.
+        host.dispatched.lock().unwrap().clear();
+        host.uncertain_remaining.store(100, Ordering::SeqCst);
+        let error = wallet.wait_for_payment("hash-2").await.unwrap_err();
+        assert!(error.to_string().contains("retries"), "{error:#}");
+        assert_eq!(
+            host.dispatched().len(),
+            (MAX_UNCERTAIN_RETRIES + 1) as usize
+        );
+
+        // Slow Uncertain responses (representing the host's ~30 s long-poll
+        // deadline) reset the retry counter and keep waiting beyond the cap.
+        host.dispatched.lock().unwrap().clear();
+        wallet.uncertain_deadline_threshold = std::time::Duration::from_millis(5);
+        *host.uncertain_delay.lock().unwrap() = Some(std::time::Duration::from_millis(8));
+        host.uncertain_remaining
+            .store(u64::from(MAX_UNCERTAIN_RETRIES) + 3, Ordering::SeqCst);
+        let tx = wallet.wait_for_payment("hash-3").await.unwrap();
+        assert_eq!(tx.status, PaymentStatus::Succeeded);
+        assert_eq!(
+            host.dispatched().len(),
+            (MAX_UNCERTAIN_RETRIES + 4) as usize
+        );
     }
 }

@@ -33,6 +33,15 @@ const STRIKE_SETTLEMENT_WAIT: std::time::Duration = std::time::Duration::from_se
 const STRIKE_SETTLEMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 const STRIKE_SETTLEMENT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Grace period past an unpaid deposit invoice's local expiry before retiring
+/// it from periodic sweeps, guarding against clock skew between local and
+/// remote wallets.
+pub(crate) const EXPIRED_DEPOSIT_RETIRE_GRACE_MS: u64 = 5 * 60 * 1_000;
+
+fn deposit_past_retire_grace(expires_at_ms: u64, now_ms: u64) -> bool {
+    expires_at_ms.saturating_add(EXPIRED_DEPOSIT_RETIRE_GRACE_MS) <= now_ms
+}
+
 impl PaymentService {
     /// Unpaid final invoices for `buyer`, after giving ones still in flight a
     /// short chance to settle. A buyer sending requests back to back pays each
@@ -321,8 +330,9 @@ impl PaymentService {
         Ok(Some(invoice))
     }
 
-    /// Refresh incoming facts for one request from the wallet. Observes only;
-    /// never treats expiry as settlement or failure.
+    /// Refresh incoming facts for one request from the wallet. Observes unpaid
+    /// finals without retiring debt on expiry; retires expired unpaid deposits
+    /// only after the post-expiry grace period confirms no payment arrived.
     pub async fn metered_refresh(&self, request_id: &str) -> Result<()> {
         for receipt in self.ledger.metered_invoices(Some(request_id))? {
             if !receipt.paid {
@@ -344,15 +354,27 @@ impl PaymentService {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Observe one issued invoice without altering an unpaid debt on expiry.
-    pub async fn refresh_invoice(&self, receipt: &MeteredInvoice) -> Result<()> {
-        let Some(payment) = self
+    /// Observe one issued invoice without altering an unpaid final debt on
+    /// expiry. Returns receiving wallet numbers when the invoice is observed
+    /// paid; retires an expired deposit once wallet lookup confirms it went
+    /// unpaid so sweeps stop polling it.
+    pub async fn refresh_invoice(
+        &self,
+        receipt: &MeteredInvoice,
+    ) -> Result<Option<SettledReceived>> {
+        let payment = self
             .wallet()
             .await?
             .lookup(&receipt.invoice.payment_hash)
-            .await?
-        else {
-            return Ok(());
+            .await?;
+        let Some(payment) = payment else {
+            if receipt.kind == MeteredInvoiceKind::Deposit
+                && deposit_past_retire_grace(receipt.invoice.expires_at_ms, crate::now_ms())
+            {
+                self.ledger
+                    .retire_expired_metered_deposit(&receipt.invoice.payment_hash)?;
+            }
+            return Ok(None);
         };
         crate::service::validate_payment_update(&payment, &receipt.invoice.payment_hash, true)?;
         if payment.status == PaymentStatus::Succeeded {
@@ -363,6 +385,7 @@ impl PaymentService {
                 ),
                 "incoming underpayment"
             );
+            let numbers = settled(&payment);
             if receipt.kind == MeteredInvoiceKind::Final {
                 let mut cache = self
                     .received_settlements
@@ -376,11 +399,19 @@ impl PaymentService {
                 } else if cache.len() >= FINAL_SETTLEMENT_CACHE {
                     cache.pop_front();
                 }
-                cache.push_back((receipt.invoice.payment_hash.clone(), settled(&payment)));
+                cache.push_back((receipt.invoice.payment_hash.clone(), numbers.clone()));
             }
             self.record_received(&receipt.invoice.payment_hash).await?;
+            return Ok(Some(numbers));
         }
-        Ok(())
+        if payment.status == PaymentStatus::Failed
+            && receipt.kind == MeteredInvoiceKind::Deposit
+            && deposit_past_retire_grace(receipt.invoice.expires_at_ms, crate::now_ms())
+        {
+            self.ledger
+                .retire_expired_metered_deposit(&receipt.invoice.payment_hash)?;
+        }
+        Ok(None)
     }
 
     /// Whether `peer` may be admitted without a deposit: it has settled a

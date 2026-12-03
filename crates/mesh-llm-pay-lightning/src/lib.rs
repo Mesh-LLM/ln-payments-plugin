@@ -270,9 +270,9 @@ impl Engine {
         Ok(())
     }
     /// Observe seller wallet receipts independently of buyer notifications.
-    /// A partial sweep can record receipts before another lookup fails, so wake
-    /// admission even on error. Durable invoice facts make repeated sweeps safe.
-    pub(crate) async fn refresh_receipts(&self) -> Result<()> {
+    /// When a cold deposit settles without a buyer `Paid`, ready its ticket and
+    /// return `Message::Ready` for the buyer so neither side stays stuck.
+    pub(crate) async fn refresh_receipts(&self) -> Result<Vec<(String, Message)>> {
         let receipts = self.service.ledger.unpaid_metered_invoices()?;
         let due = self.receipt_schedule.lock().unwrap().reserve(
             receipts
@@ -289,23 +289,87 @@ impl Engine {
                 .clone();
             let service = self.service.clone();
             observations.spawn(async move {
-                tokio::time::timeout(
+                let outcome = tokio::time::timeout(
                     std::time::Duration::from_secs(1),
                     service.refresh_invoice(&receipt),
                 )
                 .await
                 .map_err(anyhow::Error::new)
-                .and_then(|result| result)
+                .and_then(|result| result);
+                (receipt, outcome)
             });
         }
+        let mut replies = Vec::new();
         let mut first_error = None;
-        while let Some(result) = observations.join_next().await {
-            self.changed.notify_waiters();
-            if let Err(error) = result.map_err(anyhow::Error::new).and_then(|result| result) {
-                first_error.get_or_insert(error);
+        while let Some(joined) = observations.join_next().await {
+            match joined {
+                Ok((receipt, Ok(Some(settled)))) => {
+                    match receipt.kind {
+                        mesh_llm_payments::ledger::metered_invoices::MeteredInvoiceKind::Deposit => {
+                            match self.tickets.consumed(&receipt.request_id, &receipt.peer) {
+                                Ok(false) => {
+                                    match self
+                                        .service
+                                        .ledger
+                                        .metered_claim_dispatch(&receipt.request_id, &receipt.peer)
+                                    {
+                                        Ok(true) => {
+                                            if self
+                                                .tickets
+                                                .ready(&receipt.request_id, &receipt.peer)
+                                                .is_ok()
+                                            {
+                                                self.lifecycle.provider_deposit(
+                                                    &receipt.request_id,
+                                                    &receipt.invoice,
+                                                    settled,
+                                                );
+                                                replies.push((
+                                                    receipt.peer.clone(),
+                                                    Message::Ready {
+                                                        id: receipt.request_id.clone(),
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            first_error.get_or_insert(error);
+                                        }
+                                    }
+                                }
+                                Ok(true) => {}
+                                Err(error) => {
+                                    first_error.get_or_insert(error);
+                                }
+                            }
+                        }
+                        mesh_llm_payments::ledger::metered_invoices::MeteredInvoiceKind::Final => {
+                            self.observe_final_received(&receipt.request_id, &receipt.invoice)
+                                .await;
+                        }
+                    }
+                    self.changed.notify_waiters();
+                }
+                Ok((_, Ok(None))) => {}
+                Ok((_, Err(error))) => {
+                    if error.is::<tokio::time::error::Elapsed>() {
+                        self.changed.notify_waiters();
+                    }
+                    first_error.get_or_insert(error);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(anyhow::Error::new(error));
+                }
             }
         }
-        first_error.map_or(Ok(()), Err)
+        if let Some(error) = first_error {
+            if replies.is_empty() {
+                return Err(error);
+            }
+            crate::diagnostics::record_error(&error);
+        }
+        Ok(replies)
     }
 
     /// Emit the provider's final settlement for `id`, only while it is still
