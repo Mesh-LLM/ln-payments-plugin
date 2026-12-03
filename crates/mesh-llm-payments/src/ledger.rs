@@ -308,8 +308,12 @@ impl Ledger {
         let policy = self.policy()?;
         let connection = self.lock()?;
         let spent = settled_today(&connection, now_ms)?;
+        let reserved = pending_metered_deposits(&connection, "", now_ms)?;
         let remaining = if policy.mode == ApprovalMode::Automatic {
-            policy.daily_budget_msat.unwrap_or(0).saturating_sub(spent)
+            policy
+                .daily_budget_msat
+                .unwrap_or(0)
+                .saturating_sub(spent.saturating_add(reserved))
         } else {
             0
         };
@@ -336,10 +340,131 @@ impl Ledger {
             return Ok(0);
         }
         let connection = self.lock()?;
+        let committed = settled_today(&connection, now_ms)?
+            .saturating_add(pending_metered_deposits(&connection, "", now_ms)?);
         Ok(policy
             .daily_budget_msat
             .unwrap_or(0)
-            .saturating_sub(settled_today(&connection, now_ms)?))
+            .saturating_sub(committed))
+    }
+
+    /// Atomically propose, pin admission terms, and approve a metered buyer
+    /// request while reserving in-flight unpaid deposits against the daily
+    /// budget so concurrent admissions cannot bypass it.
+    pub fn accept_metered_admission(
+        &self,
+        terms: &RequestTerms,
+        admission: &mesh_llm_payments_types::metered_wire::AdmissionTerms,
+        now_ms: u64,
+    ) -> Result<()> {
+        terms.pricing.validate()?;
+        ensure!(
+            terms.max_total_msat > 0 && terms.max_total_msat <= i64::MAX as u64,
+            "invalid spending limit"
+        );
+        ensure!(
+            terms.max_output_tokens > 0,
+            "finite positive output allowance required"
+        );
+        let terms_json = serde_json::to_string(terms)?;
+        let admission_key = format!("metered-payer/{}", admission.id);
+        let admission_json = serde_json::to_string(admission)?;
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO requests(id,terms,state,cap,spent) VALUES (?1,?2,'pending',?3,0)",
+            params![terms.id, terms_json, sql_amount(terms.max_total_msat)?],
+        )?;
+        let existing_terms: String =
+            transaction.query_row("SELECT terms FROM requests WHERE id=?", [&terms.id], |r| {
+                r.get(0)
+            })?;
+        ensure!(
+            existing_terms == terms_json,
+            "request identity reused with different payment terms"
+        );
+        transaction.execute(
+            "INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO NOTHING",
+            params![admission_key, admission_json],
+        )?;
+        let existing_admission: String = transaction.query_row(
+            "SELECT value FROM settings WHERE key=?",
+            [&admission_key],
+            |r| r.get(0),
+        )?;
+        ensure!(existing_admission == admission_json, "admission changed");
+        let state: String =
+            transaction.query_row("SELECT state FROM requests WHERE id=?", [&terms.id], |r| {
+                r.get(0)
+            })?;
+        if state == "approved" {
+            if admission.deposit_msat > 0 && terms.expires_at_ms <= now_ms {
+                let has_deposit_charge: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM charges WHERE request_id=?1 AND segment=0)",
+                    [&terms.id],
+                    |r| r.get(0),
+                )?;
+                if !has_deposit_charge {
+                    transaction.execute(
+                        "UPDATE requests SET state='failed' WHERE id=?1 AND state='approved' AND NOT EXISTS(SELECT 1 FROM charges WHERE request_id=?1)",
+                        [&terms.id],
+                    )?;
+                    transaction.commit()?;
+                    anyhow::bail!("metered admission expired before deposit started");
+                }
+            }
+            transaction.commit()?;
+            return Ok(());
+        }
+        ensure!(
+            state == "pending",
+            "request cannot be approved in state {state}"
+        );
+        ensure!(terms.expires_at_ms > now_ms, "request terms have expired");
+        let policy_json: Option<String> = transaction
+            .query_row("SELECT value FROM settings WHERE key='policy'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let policy: Policy = policy_json
+            .map(|j| serde_json::from_str(&j))
+            .transpose()?
+            .unwrap_or_default();
+        ensure!(
+            policy.mode == ApprovalMode::Automatic,
+            "paid inference is disabled by free-only policy"
+        );
+        policy.validate()?;
+        let budget_msat = policy.daily_budget_msat.unwrap_or(0);
+        let settled_today_msat = settled_today(&transaction, now_ms)?;
+        let pending_deposits_msat = pending_metered_deposits(&transaction, &terms.id, now_ms)?;
+        let committed_msat = settled_today_msat.saturating_add(pending_deposits_msat);
+        ensure!(
+            budget_msat > committed_msat
+                && budget_msat.saturating_sub(committed_msat) >= admission.deposit_msat,
+            "daily payment budget exhausted: budget_msat={budget_msat}, settled_today_msat={settled_today_msat}, pending_deposits_msat={pending_deposits_msat}, deposit_msat={}",
+            admission.deposit_msat
+        );
+        transaction.execute(
+            "UPDATE requests SET state='approved' WHERE id=?",
+            [&terms.id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Durably record that an inference request was dispatched against buyer
+    /// admission `id`, so `receive_settlement` only pays for dispatched work
+    /// (including after a restart).
+    pub fn mark_metered_dispatched(&self, id: &str) -> Result<()> {
+        self.set_setting(&format!("metered-dispatched/{id}"), "1")
+    }
+
+    /// Whether an inference request was durably dispatched for admission `id`.
+    pub fn is_metered_dispatched(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .get_setting(&format!("metered-dispatched/{id}"))?
+            .is_some())
     }
 
     pub fn approve(&self, id: &str, now_ms: u64) -> Result<()> {
@@ -513,6 +638,22 @@ impl Ledger {
         Ok(())
     }
 
+    pub fn fail_uncharged_authorization(&self, id: &str) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE requests SET state='failed' WHERE id=?1 AND state='approved' AND NOT EXISTS(SELECT 1 FROM charges WHERE request_id=?1)",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_segment_charge(&self, id: &str, segment: u32) -> Result<bool> {
+        Ok(self.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM charges WHERE request_id=?1 AND segment=?2)",
+            params![id, segment],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Only call after the provider guarantees that this attempt did not submit.
     pub fn fail_unsubmitted(&self, hash: &str) -> Result<()> {
         let mut connection = self.lock()?;
@@ -619,12 +760,15 @@ impl Ledger {
         };
         // Record the actual debit even if a provider violates its fee guarantee.
         // Keeping real spend prevents an erroneous provider from resetting budget.
+        // Bucket by local `now_ms`, never the wallet's `settled_at_ms`: a wallet
+        // reporting 0 or Unix seconds would otherwise place spend in 1970 and
+        // silently disable the daily budget.
         transaction.execute(
             "UPDATE charges SET state=?1,total=?2,settled_day=?3 WHERE hash=?4",
             params![
                 state,
                 sql_amount(total)?,
-                sql_amount(payment.settled_at_ms.unwrap_or(now_ms) / DAY_MS)?,
+                sql_amount(now_ms / DAY_MS)?,
                 hash
             ],
         )?;
@@ -706,4 +850,50 @@ fn settled_today(connection: &rusqlite::Connection, now_ms: u64) -> Result<u64> 
         [sql_amount(now_ms / DAY_MS)?],
         |r| read_amount(r, 0),
     )?)
+}
+
+/// Deposits committed by currently open metered buyer admissions whose deposit
+/// charge is still active or whose uncharged approval has not yet expired.
+fn pending_metered_deposits(
+    connection: &rusqlite::Connection,
+    exclude_id: &str,
+    now_ms: u64,
+) -> Result<u64> {
+    let mut statement = connection.prepare(
+        "SELECT CAST(json_extract(s.value, '$.deposit_msat') AS INTEGER),
+                CAST(json_extract(r.terms, '$.expires_at_ms') AS INTEGER),
+                c.state,
+                c.invoice
+         FROM requests r
+         JOIN settings s ON s.key = 'metered-payer/' || r.id
+         LEFT JOIN charges c ON c.request_id = r.id AND c.segment = 0
+         WHERE r.state = 'approved'
+           AND r.id != ?1
+           AND (c.state IS NULL OR c.state NOT IN ('succeeded', 'failed', 'retired'))",
+    )?;
+    let rows = statement.query_map([exclude_id], |r| {
+        Ok((
+            read_amount(r, 0)?,
+            read_amount(r, 1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let mut total = 0u64;
+    for row in rows {
+        let (deposit_msat, terms_expires_at_ms, charge_state, bolt11) = row?;
+        let active = match charge_state.as_deref() {
+            Some("pending") => true,
+            Some("prepared") => bolt11
+                .as_deref()
+                .and_then(|raw| Invoice::parse(raw).ok())
+                .is_some_and(|invoice| invoice.expires_at_ms > now_ms),
+            None => terms_expires_at_ms > now_ms,
+            _ => false,
+        };
+        if active {
+            total = total.saturating_add(deposit_msat);
+        }
+    }
+    Ok(total)
 }

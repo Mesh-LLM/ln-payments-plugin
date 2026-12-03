@@ -50,8 +50,8 @@ impl PaymentService {
             admission.deposit_msat <= self.ledger.admission_deposit_msat()?,
             "seller deposit exceeds this node's configured deposit"
         );
-        self.authorize_terms(&terms).await?;
-        self.save_admission(&admission)
+        self.ledger
+            .accept_metered_admission(&terms, &admission, crate::now_ms())
     }
 
     /// Pay the deposit of an accepted admission. The amount is the admission's
@@ -65,6 +65,15 @@ impl PaymentService {
             .admission(&request_id)?
             .context("unknown metered admission")?;
         ensure!(admission.deposit_msat > 0, "admission required no deposit");
+        if !self.ledger.has_segment_charge(&request_id, 0)?
+            && self
+                .ledger
+                .request_terms(&request_id)?
+                .is_some_and(|terms| terms.expires_at_ms <= crate::now_ms())
+        {
+            self.ledger.fail_uncharged_authorization(&request_id)?;
+            anyhow::bail!("metered admission expired before deposit started");
+        }
         self.pay_metered(&request_id, 0, admission.deposit_msat, invoice)
             .await
     }
@@ -139,7 +148,7 @@ impl PaymentService {
     /// Close a metered request on the seller's authoritative Complete: a
     /// deposit that was never submitted is retired, then the request finishes.
     pub async fn finish_metered(&self, id: &str) -> Result<()> {
-        let _guard = self.payment_lock.lock().await;
+        let _guard = self.request_lock(id).await;
         if self.admission(id)?.is_some() {
             self.ledger.retire_unsubmitted_metered_deposit(id)?;
         }
@@ -156,7 +165,7 @@ impl PaymentService {
     /// Observe wallet facts without resubmitting. Expiry alone is not failure:
     /// only a successful lookup proving no wallet record can retire a charge.
     pub(crate) async fn observe_metered_charge(&self, charge: &Charge) -> Result<()> {
-        let _guard = self.payment_lock.lock().await;
+        let _guard = self.request_lock(&charge.request_id).await;
         if self
             .ledger
             .charge_state(&charge.invoice.payment_hash)?
@@ -218,21 +227,11 @@ impl PaymentService {
     /// Pin the receiving wallet to the first invoice's payee, so a final
     /// invoice cannot redirect the remainder to another wallet.
     async fn pin_payee(&self, id: &str, payee: &str) -> Result<()> {
-        let _guard = self.payment_lock.lock().await;
+        let _guard = self.request_lock(id).await;
         let key = payee_key(id);
         match self.ledger.get_setting(&key)? {
             Some(existing) => ensure!(existing == payee, "receiving wallet changed"),
             None => self.ledger.set_setting(&key, payee)?,
-        }
-        Ok(())
-    }
-
-    fn save_admission(&self, admission: &AdmissionTerms) -> Result<()> {
-        let key = admission_key(&admission.id);
-        let value = serde_json::to_string(admission)?;
-        match self.ledger.get_setting(&key)? {
-            Some(existing) => ensure!(existing == value, "admission changed"),
-            None => self.ledger.set_setting(&key, &value)?,
         }
         Ok(())
     }

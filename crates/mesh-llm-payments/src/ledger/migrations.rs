@@ -9,7 +9,9 @@ use rusqlite::Connection;
 /// 6: `metered_requests.model`, so a reused request ID cannot change model;
 /// `metered_requests.min_payment_msat`, the minimum recorded at admission; and
 /// per-model admission deposits in `model_deposits`.
-const VERSION: u32 = 6;
+/// 7: backfill `metered-dispatched/<id>` for pre-upgrade approved metered buyer
+/// requests so in-flight requests can still settle after upgrading.
+const VERSION: u32 = 7;
 
 /// First schema with the metered tables; later versions extend it in place.
 const METERED_VERSION: u32 = 5;
@@ -21,6 +23,15 @@ const METERED_VERSION: u32 = 5;
 /// again for a request that is already finalized or abandoned.
 const V5_TO_V6: &str = "ALTER TABLE metered_requests ADD COLUMN model TEXT NOT NULL DEFAULT '';
      ALTER TABLE metered_requests ADD COLUMN min_payment_msat INTEGER NOT NULL DEFAULT 1000;";
+
+/// Pre-v7 binaries did not record `metered-dispatched/<id>` when dispatching a
+/// request. Mark any already-approved metered buyer request as dispatched on
+/// upgrade so settlements for in-flight exchanges are not rejected.
+const V6_TO_V7: &str = "INSERT OR IGNORE INTO settings(key, value)
+     SELECT 'metered-dispatched/' || r.id, '1'
+     FROM requests r
+     JOIN settings s ON s.key = 'metered-payer/' || r.id
+     WHERE r.state = 'approved';";
 
 /// Seller-side tables of the retired fixed-allowance protocol. Their debt was
 /// recorded under a protocol no peer can settle any more, so it is dropped
@@ -47,6 +58,9 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
             transaction.execute_batch(V5_TO_V6)?;
         }
         transaction.execute_batch(include_str!("schema.sql"))?;
+        if (METERED_VERSION..7).contains(&version) {
+            transaction.execute_batch(V6_TO_V7)?;
+        }
         transaction.execute_batch(LEGACY_TABLES)?;
         transaction.pragma_update(None, "user_version", VERSION)?;
         transaction.commit()?;

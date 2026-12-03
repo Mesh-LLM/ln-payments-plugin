@@ -71,7 +71,17 @@ async fn distinct_wallet_children_settle_the_common_payment_protocol() {
         .unwrap()
         .remove(0);
     let paid = buyer.channel("seller", admission).await.unwrap().remove(0);
-    seller.channel("buyer", paid).await.unwrap();
+    let ready = seller.channel("buyer", paid).await.unwrap().remove(0);
+    buyer.channel("seller", ready).await.unwrap();
+    buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            Some("cross-wallet"),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
     let decision = seller
         .gate(
             &json!({"phase":"request_received", "observation_point":"serving_host_ingress",

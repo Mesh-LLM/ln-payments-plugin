@@ -169,6 +169,10 @@ pub struct Engine {
     wanted: std::sync::Mutex<Recent<Recent<()>>>,
     /// Buyer: the models this node asked each seller to quote.
     asked: std::sync::Mutex<Recent<Recent<()>>>,
+    /// Buyer: the one unconsumed admission currently in flight or awaiting
+    /// dispatch for each `(seller, model)`. Prevents a seller from flooding
+    /// concurrent unsolicited admissions before the current ticket is used.
+    buyer_inflight: std::sync::Mutex<BTreeMap<(String, String), String>>,
     buyer_ready: std::sync::Mutex<BTreeSet<(String, String)>>,
     /// The ready admission each `buyer_ready` entry stands for.
     ready_ids: std::sync::Mutex<BTreeMap<(String, String), String>>,
@@ -208,6 +212,7 @@ impl Engine {
             requote: Default::default(),
             wanted: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             asked: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            buyer_inflight: Default::default(),
             buyer_ready: Default::default(),
             ready_ids: Default::default(),
             refused: Default::default(),
@@ -367,6 +372,7 @@ impl Engine {
                     })
                     .await?;
                 self.service.finish_metered(&id).await?;
+                self.release_buyer_admission(peer, &terms.model, &id);
                 self.lifecycle.abandoned(&id);
                 Ok(self.scoped_quote(peer))
             }
@@ -422,6 +428,10 @@ impl Engine {
             .request_terms(&id)?
             .context("unknown buyer admission")?;
         ensure!(terms.peer == peer, "settlement from wrong seller");
+        ensure!(
+            self.service.ledger.is_metered_dispatched(&id)?,
+            "settlement for undispatched admission"
+        );
         let final_invoice = bill.invoice.clone();
         let settled = self
             .service
@@ -442,6 +452,72 @@ impl Engine {
         self.service.finish_metered(&id).await?;
         Ok(vec![Message::Paid { id }])
     }
+    /// Reserve the one unconsumed admission slot for `(peer, model)`. Replays
+    /// of the same admission `id` are allowed; a different `id` is rejected
+    /// while an earlier open admission is still in flight or waiting for
+    /// dispatch. Returns `true` when this call newly claimed the slot and
+    /// `false` for a replay of the already-claimed `id`.
+    ///
+    /// Lock order: `buyer_inflight` -> `ready_ids`. Callers must never hold
+    /// `ready_ids` when acquiring `buyer_inflight`.
+    fn claim_buyer_admission(&self, peer: &str, model: &str, id: &str) -> Result<bool> {
+        let key = (peer.to_owned(), model.to_owned());
+        let mut inflight = self.buyer_inflight.lock().unwrap();
+        if let Some(existing) = inflight.get(&key) {
+            if existing == id {
+                return Ok(false);
+            }
+            if matches!(
+                self.service.ledger.request_state(existing)?.as_deref(),
+                Some("pending" | "approved") | None
+            ) {
+                bail!("admission already pending for this model");
+            }
+        }
+        if let Some(ready) = self.ready_ids.lock().unwrap().get(&key)
+            && ready != id
+            && matches!(
+                self.service.ledger.request_state(ready)?.as_deref(),
+                Some("pending" | "approved")
+            )
+        {
+            bail!("ready ticket already pending for this model");
+        }
+        inflight.insert(key, id.to_owned());
+        Ok(true)
+    }
+
+    fn release_buyer_admission(&self, peer: &str, model: &str, id: &str) {
+        let key = (peer.to_owned(), model.to_owned());
+        let mut inflight = self.buyer_inflight.lock().unwrap();
+        if inflight.get(&key).map(String::as_str) == Some(id) {
+            inflight.remove(&key);
+        }
+    }
+
+    fn release_buyer_admission_if_unapproved(
+        &self,
+        peer: &str,
+        model: &str,
+        id: &str,
+        created: bool,
+    ) {
+        if !created {
+            return;
+        }
+        if self
+            .service
+            .ledger
+            .request_state(id)
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some("approved")
+        {
+            self.release_buyer_admission(peer, model, id);
+        }
+    }
+
     /// Buyer side of a quoted admission: authorize against policy, pin the
     /// terms, pay any deposit, and tell the seller it is paid.
     async fn accept_admission(
@@ -464,8 +540,39 @@ impl Engine {
         {
             return Ok(vec![]);
         }
-        let cap = self.buyer_cap(peer, &terms.model, &terms.pricing).await?;
-        let stored = self.service.ledger.request_terms(&terms.id)?;
+        ensure!(
+            terms.deposit_msat == 0 || invoice.is_some(),
+            "deposit admission missing invoice"
+        );
+        ensure!(
+            terms.deposit_msat > 0 || invoice.is_none(),
+            "unexpected invoice for zero-deposit admission"
+        );
+        if let Some(invoice) = invoice.as_ref() {
+            ensure!(
+                invoice.amount_msat == Some(terms.deposit_msat),
+                "invoice amount does not match the admission"
+            );
+            ensure!(
+                *invoice == Invoice::parse(&invoice.bolt11)?,
+                "invoice metadata mismatch"
+            );
+        }
+        let claimed = self.claim_buyer_admission(peer, &terms.model, &terms.id)?;
+        let cap = match self.buyer_cap(peer, &terms.model, &terms.pricing).await {
+            Ok(cap) => cap,
+            Err(error) => {
+                self.release_buyer_admission_if_unapproved(peer, &terms.model, &terms.id, claimed);
+                return Err(error);
+            }
+        };
+        let stored = match self.service.ledger.request_terms(&terms.id) {
+            Ok(stored) => stored,
+            Err(error) => {
+                self.release_buyer_admission_if_unapproved(peer, &terms.model, &terms.id, claimed);
+                return Err(error);
+            }
+        };
         let proposed = RequestTerms {
             exchange_id: None,
             id: terms.id.clone(),
@@ -478,24 +585,30 @@ impl Engine {
             expires_at_ms: mesh_llm_wallet::now_ms() + 60_000,
         };
         let proposed = if let Some(stored) = stored {
-            ensure!(
-                stored.peer == peer
-                    && stored.model == terms.model
-                    && stored.pricing == terms.pricing,
-                "admission owner or terms changed"
-            );
+            if !(stored.peer == peer
+                && stored.model == terms.model
+                && stored.pricing == terms.pricing)
+            {
+                self.release_buyer_admission_if_unapproved(peer, &terms.model, &terms.id, claimed);
+                bail!("admission owner or terms changed");
+            }
             stored
         } else {
             proposed
         };
 
-        self.service
+        if let Err(error) = self
+            .service
             .accept_admission(AcceptAdmissionRequest {
                 billing_revision: BillingRevision::V3,
                 terms: proposed,
                 admission: terms.clone(),
             })
-            .await?;
+            .await
+        {
+            self.release_buyer_admission_if_unapproved(peer, &terms.model, &terms.id, claimed);
+            return Err(error);
+        }
         let Some(invoice) = invoice else {
             self.lifecycle.payer_admitted(&terms, cap, None);
             return Ok(vec![Message::Paid { id: terms.id }]);
@@ -519,8 +632,15 @@ impl Engine {
                     // fresh invoice; an unresolved one may still settle and must
                     // never be paid twice.
                     if self.service.ledger.charge_state(&hash)?.as_deref() != Some("failed") {
+                        self.release_buyer_admission_if_unapproved(
+                            peer,
+                            &terms.model,
+                            &terms.id,
+                            claimed,
+                        );
                         return Err(error);
                     }
+                    self.release_buyer_admission(peer, &terms.model, &terms.id);
                     crate::diagnostics::record_error(
                         &error.context("deposit failed; quoting again"),
                     );
@@ -703,6 +823,10 @@ impl Engine {
         // that still writes after this is undone by `unask`.
         self.asked.lock().unwrap().remove(peer);
         self.wanted.lock().unwrap().remove(peer);
+        self.buyer_inflight
+            .lock()
+            .unwrap()
+            .retain(|(seller, _), _| seller != peer);
         self.connected.disconnect(peer);
         // A later connection quotes again; until then requests reach `peer_up`.
         self.refused
@@ -1012,9 +1136,13 @@ impl Engine {
                     self.changed.notify_waiters();
                     return refusal.map(|refusal| refusal.unwrap_or_else(payment_required));
                 }
-                if let (Some(id), Some(exchange)) =
-                    (self.ready_ids.lock().unwrap().remove(&key), exchange)
-                {
+                let id = self.ready_ids.lock().unwrap().remove(&key);
+                let Some(id) = id else {
+                    continue;
+                };
+                self.release_buyer_admission(peer, model, &id);
+                self.service.ledger.mark_metered_dispatched(&id)?;
+                if let Some(exchange) = exchange {
                     self.lifecycle.payer_dispatched(&id, exchange);
                 }
                 return Ok(OpenAiExchangeDecision::default());

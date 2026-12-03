@@ -939,3 +939,257 @@ async fn conflicting_concurrent_outcomes_have_one_durable_winner() -> Result<()>
     assert_eq!(accepted, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn replayed_admission_or_settlement_never_resubmits_uncertain_metered_charge() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    service
+        .accept_admission(AcceptAdmissionRequest {
+            billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+            terms: local("uncertain-dep", 50_000),
+            admission: admission("uncertain-dep", 1000),
+        })
+        .await?;
+    wallet.lose_response.store(true, Ordering::SeqCst);
+    let dep_invoice = invoice(93, 1000);
+    assert!(
+        service
+            .pay_deposit(PayDepositRequest {
+                request_id: "uncertain-dep".into(),
+                invoice: dep_invoice.clone(),
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
+
+    // Wallet lookup transiently misses the submitted deposit: a replayed
+    // `pay_deposit` must stay observe-only instead of calling `pay` again.
+    wallet.hide_payments.store(true, Ordering::SeqCst);
+    assert!(
+        service
+            .pay_deposit(PayDepositRequest {
+                request_id: "uncertain-dep".into(),
+                invoice: dep_invoice.clone(),
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
+
+    // Once the wallet reports the deposit, replay observes and succeeds cleanly.
+    wallet.hide_payments.store(false, Ordering::SeqCst);
+    service
+        .pay_deposit(PayDepositRequest {
+            request_id: "uncertain-dep".into(),
+            invoice: dep_invoice,
+        })
+        .await?;
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
+
+    // Same guarantee for the final invoice on replayed `settle_final`.
+    wallet.lose_response.store(true, Ordering::SeqCst);
+    let final_req = settlement(
+        "uncertain-dep",
+        Some((100, 100)),
+        Some(2000),
+        1000,
+        Some(invoice(94, 1000)),
+    );
+    assert!(service.settle_final(final_req.clone()).await.is_err());
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
+    wallet.hide_payments.store(true, Ordering::SeqCst);
+    assert!(service.settle_final(final_req.clone()).await.is_err());
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
+    wallet.hide_payments.store(false, Ordering::SeqCst);
+    service.settle_final(final_req).await?;
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_hold_invoice_does_not_block_other_sellers_and_times_out() -> Result<()> {
+    struct HoldWallet {
+        stalled_hash: String,
+        entered: tokio::sync::Notify,
+        inner: Arc<MockWallet>,
+    }
+    #[async_trait::async_trait]
+    impl WalletProvider for HoldWallet {
+        async fn balance(&self) -> Result<crate::wallet::Balance> {
+            self.inner.balance().await
+        }
+        async fn create_invoice(
+            &self,
+            amount_msat: Option<u64>,
+            expiry_secs: u32,
+        ) -> Result<Invoice> {
+            self.inner.create_invoice(amount_msat, expiry_secs).await
+        }
+        async fn pay(
+            &self,
+            invoice: &Invoice,
+            amount_msat: u64,
+            max_total_msat: u64,
+        ) -> Result<Transaction, PayError> {
+            if invoice.payment_hash == self.stalled_hash {
+                self.entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            self.inner.pay(invoice, amount_msat, max_total_msat).await
+        }
+        async fn lookup(&self, payment_hash: &str) -> Result<Option<Transaction>> {
+            self.inner.lookup(payment_hash).await
+        }
+        async fn wait_for_payment(&self, payment_hash: &str) -> Result<Transaction> {
+            self.inner.wait_for_payment(payment_hash).await
+        }
+        async fn transactions(&self, limit: usize) -> Result<Vec<Transaction>> {
+            self.inner.transactions(limit).await
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let hold_invoice = invoice(95, 1000);
+    let honest_invoice = invoice(96, 1000);
+    let wallet = Arc::new(HoldWallet {
+        stalled_hash: hold_invoice.payment_hash.clone(),
+        entered: tokio::sync::Notify::new(),
+        inner: Arc::new(MockWallet::default()),
+    });
+    let mut service = PaymentService::with_provider(dir.path(), wallet.clone())?;
+    service.set_payment_submit_timeout(std::time::Duration::from_millis(200));
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(100_000),
+        ..Default::default()
+    })?;
+    for id in ["hold-seller", "honest-seller"] {
+        service
+            .accept_admission(AcceptAdmissionRequest {
+                billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+                terms: local(id, 50_000),
+                admission: admission(id, 1000),
+            })
+            .await?;
+    }
+    let service = Arc::new(service);
+    let hold_service = service.clone();
+    let hold_task = tokio::spawn(async move {
+        hold_service
+            .pay_deposit(PayDepositRequest {
+                request_id: "hold-seller".into(),
+                invoice: hold_invoice,
+            })
+            .await
+    });
+    wallet.entered.notified().await;
+
+    // While `hold-seller` is stalled inside `wallet.pay`, `honest-seller` must
+    // pay immediately without waiting for the HOLD timeout.
+    let honest = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        service.pay_deposit(PayDepositRequest {
+            request_id: "honest-seller".into(),
+            invoice: honest_invoice,
+        }),
+    )
+    .await
+    .expect("honest payment was blocked by stalled HOLD invoice")?;
+    assert_eq!(honest.status, PaymentStatus::Succeeded);
+
+    // The stalled HOLD invoice times out cleanly and stays pending for later
+    // observation instead of hanging forever.
+    assert!(hold_task.await?.is_err());
+    assert_eq!(service.ledger.pending_charges()?.len(), 1);
+    assert_eq!(
+        service.ledger.pending_charges()?[0].request_id,
+        "hold-seller"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_admissions_reserve_deposits_against_daily_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, service) = open(dir.path());
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(2_000),
+        ..Default::default()
+    })?;
+    let service = Arc::new(service);
+    let barrier = Arc::new(tokio::sync::Barrier::new(6));
+    let mut tasks = Vec::new();
+    for index in 0..6 {
+        let service = service.clone();
+        let barrier = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            let id = format!("flood-{index}");
+            barrier.wait().await;
+            service
+                .accept_admission(AcceptAdmissionRequest {
+                    billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+                    terms: local(&id, 50_000),
+                    admission: admission(&id, 1_000),
+                })
+                .await
+        }));
+    }
+    let mut approved = 0;
+    for task in tasks {
+        approved += usize::from(task.await?.is_ok());
+    }
+    assert_eq!(
+        approved, 2,
+        "at most daily_budget / deposit_msat concurrent admissions may be approved"
+    );
+    assert_eq!(service.ledger.available_budget(crate::now_ms())?, 0);
+    assert_eq!(
+        service.ledger.policy_status(crate::now_ms())?["remaining_daily_budget_msat"],
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_uncharged_deposit_reservation_releases_budget_and_cannot_be_paid() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, service) = open(dir.path());
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(1_000),
+        ..Default::default()
+    })?;
+    let now = crate::now_ms();
+    let mut terms = local("expiring", 50_000);
+    terms.expires_at_ms = now + 100;
+    service
+        .accept_admission(AcceptAdmissionRequest {
+            billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+            terms,
+            admission: admission("expiring", 1_000),
+        })
+        .await?;
+    assert_eq!(service.ledger.available_budget(now)?, 0);
+    // Past the approval expiry with no deposit charge started, the reservation
+    // expires so it cannot pin the daily budget forever.
+    assert_eq!(service.ledger.available_budget(now + 200)?, 1_000);
+
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert!(
+        service
+            .pay_deposit(PayDepositRequest {
+                request_id: "expiring".into(),
+                invoice: invoice(1, 1_000),
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        service.ledger.request_state("expiring")?.as_deref(),
+        Some("failed")
+    );
+    Ok(())
+}
