@@ -637,6 +637,20 @@ impl Ledger {
         .collect()
     }
 
+    /// Open buyer requests (excluding manual `wallet-send` rows), filtered in
+    /// SQL so periodic recovery never scans or parses completed history.
+    pub fn approved_buyer_requests(&self) -> Result<Vec<RequestTerms>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT terms FROM requests
+             WHERE state = 'approved'
+               AND json_extract(terms, '$.peer') != 'wallet-send'
+             ORDER BY rowid DESC",
+        )?;
+        let rows = statement.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
     pub fn request_state(&self, id: &str) -> Result<Option<String>> {
         Ok(self
             .lock()?
@@ -854,6 +868,14 @@ impl Ledger {
 }
 
 fn finalize_terminal_requests(connection: &Connection) -> Result<()> {
+    let has_approved: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM requests WHERE state='approved')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_approved {
+        return Ok(());
+    }
     connection.execute("UPDATE charges SET state='failed' WHERE state='prepared' AND EXISTS(SELECT 1 FROM charges sibling WHERE sibling.request_id=charges.request_id AND sibling.state='failed')", [])?;
     // Failure revokes unused authorization, but cannot release any uncertain
     // sibling charge. A send has only one charge and can close on success.

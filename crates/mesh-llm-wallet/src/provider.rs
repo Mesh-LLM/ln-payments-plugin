@@ -175,6 +175,12 @@ pub trait WalletProvider: Send + Sync {
     async fn wait_for_arrival(&self, payment_hash: &str) -> Result<Transaction> {
         self.wait_for_payment(payment_hash).await
     }
+
+    /// Capabilities declared by this wallet backend. Defaults match the
+    /// original `wallet.v1` contract.
+    fn features(&self) -> crate::contract::WalletFeatures {
+        crate::contract::WalletFeatures::default()
+    }
 }
 
 #[cfg(test)]

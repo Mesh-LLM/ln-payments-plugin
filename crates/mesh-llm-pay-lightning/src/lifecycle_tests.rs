@@ -339,3 +339,15 @@ fn drops_are_reported_once_per_batch() {
     super::report_drops(&dropped, &mut reported);
     assert_eq!(reported, 5);
 }
+
+#[test]
+fn bounded_map_evicts_oldest_entry_instead_of_clearing_live_entries() {
+    let mut map = super::BoundedMap::default();
+    for index in 0..super::OPEN_LIMIT {
+        map.insert(&format!("k{index}"), index);
+    }
+    map.insert("newest", super::OPEN_LIMIT);
+    assert!(!map.contains_key("k0"), "oldest key must be evicted");
+    assert!(map.contains_key("k1"), "live entries must survive eviction");
+    assert_eq!(map.get("newest"), Some(&super::OPEN_LIMIT));
+}

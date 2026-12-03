@@ -9,6 +9,7 @@ use tokio::sync::Mutex;
 
 pub struct ChildWallet {
     transport: crate::wallet_transport::Transport,
+    features: std::sync::OnceLock<WalletFeatures>,
     _child: Mutex<tokio::process::Child>,
     _ownership: std::fs::File,
 }
@@ -71,6 +72,7 @@ impl ChildWallet {
                 LocalStream::Unix(stream),
                 plugin.into(),
             ),
+            features: std::sync::OnceLock::new(),
             _child: Mutex::new(child),
             _ownership: ownership,
         });
@@ -103,6 +105,7 @@ impl ChildWallet {
                 },
             )
             .await?;
+        let _ = wallet.features.set(opened.features);
         let pin = WalletPin {
             plugin: plugin.into(),
             wallet_id: opened.identity.wallet_id,
@@ -164,6 +167,9 @@ impl std::error::Error for WalletCallError {}
 
 #[async_trait]
 impl WalletProvider for ChildWallet {
+    fn features(&self) -> WalletFeatures {
+        self.features.get().cloned().unwrap_or_default()
+    }
     async fn balance(&self) -> Result<Balance> {
         self.call(ops::BALANCE, &Empty {}).await
     }

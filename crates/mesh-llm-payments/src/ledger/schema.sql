@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS charges(
     max_total INTEGER NOT NULL, state TEXT NOT NULL, total INTEGER NOT NULL,
     settled_day INTEGER, UNIQUE(request_id,segment)
 );
+CREATE INDEX IF NOT EXISTS requests_state ON requests(state);
 CREATE INDEX IF NOT EXISTS charges_state ON charges(state);
 
 CREATE TABLE IF NOT EXISTS metered_requests(
@@ -33,3 +34,4 @@ CREATE TABLE IF NOT EXISTS metered_invoices(
 );
 CREATE INDEX IF NOT EXISTS metered_requests_peer ON metered_requests(peer,state);
 CREATE INDEX IF NOT EXISTS metered_invoices_peer_state ON metered_invoices(peer,kind,state);
+CREATE INDEX IF NOT EXISTS metered_invoices_state ON metered_invoices(state);

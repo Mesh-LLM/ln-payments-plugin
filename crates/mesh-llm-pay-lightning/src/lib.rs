@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Credit-first plugin protocol. A prepared admission is single-use and owner-bound.
 mod connections;
 pub mod diagnostics;
@@ -39,6 +40,17 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) trait MutexExt<T> {
+    fn lock_unpoisoned(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> MutexExt<T> for std::sync::Mutex<T> {
+    fn lock_unpoisoned(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// A bounded map that drops its least recently touched key when full, never the
 /// whole map: clearing would widen every other peer's scope at once, and dropping
 /// the smallest key would let a peer pick an id that is never evicted (or always is).
@@ -76,10 +88,21 @@ impl<V> Recent<V> {
     fn get(&self, key: &str) -> Option<&V> {
         self.map.get(key)
     }
+    fn contains(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
     fn remove(&mut self, key: &str) {
         if self.map.remove(key).is_some() {
             self.order.retain(|k| k != key);
         }
+    }
+}
+
+impl Recent<()> {
+    fn insert(&mut self, key: &str) -> bool {
+        let existed = self.contains(key);
+        self.touch(key, || ());
+        !existed
     }
 }
 
@@ -90,6 +113,10 @@ const WANTED_PEERS: usize = 1024;
 const WANTED_MODELS: usize = 64;
 /// Longest model name a peer's `Hello` may carry; longer names are dropped.
 const MODEL_NAME_BYTES: usize = 256;
+/// Longest admission ID accepted from a seller.
+const MAX_ADMISSION_ID_BYTES: usize = 128;
+/// Bound on remembered ticket IDs in `vouched` and `ready_seen`.
+const TICKET_HISTORY_CAP: usize = 4096;
 
 /// How long the provider waits for the wallet's record of a settled final
 /// invoice before emitting its settlement event without the wallet's numbers.
@@ -215,10 +242,7 @@ struct GateWaiterGuard<'a> {
 
 impl Drop for GateWaiterGuard<'_> {
     fn drop(&mut self) {
-        let mut waiters = self
-            .waiters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut waiters = self.waiters.lock_unpoisoned();
         waiters.total = waiters.total.saturating_sub(1);
         if let Some(count) = waiters.per_peer.get_mut(&self.peer) {
             *count = count.saturating_sub(1);
@@ -259,10 +283,7 @@ struct PaidInflightGuard<'a> {
 
 impl Drop for PaidInflightGuard<'_> {
     fn drop(&mut self) {
-        self.set
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.id);
+        self.set.lock_unpoisoned().remove(&self.id);
     }
 }
 
@@ -271,8 +292,16 @@ type InflightExchanges = std::collections::HashMap<
     std::collections::HashMap<String, (String, std::time::Instant)>,
 >;
 
+/// Base backoff between periodic `Recover` probes for one dispatched admission.
+const PERIODIC_RECOVER_BASE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Upper bound on backoff between periodic `Recover` probes for one admission.
+const PERIODIC_RECOVER_CAP: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// Maximum periodic `Recover` probes for one admission while connected before
+/// stopping until a reconnect (avoids spamming sellers that never admitted it).
+const MAX_PERIODIC_RECOVER_ATTEMPTS: u32 = 8;
+
 pub struct Engine {
-    known: std::sync::Mutex<BTreeSet<String>>,
+    known: std::sync::Mutex<Recent<()>>,
     /// Per-peer quote lock so one strike-blocked peer never stalls honest buyers.
     quote_locks: std::sync::Mutex<
         std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
@@ -298,8 +327,8 @@ pub struct Engine {
     /// `terminal`, mapping `peer -> exchange -> (admission_id, started_at)`.
     inflight_exchanges: std::sync::Mutex<InflightExchanges>,
     connected: connections::Connections,
-    vouched: std::sync::Mutex<BTreeSet<String>>,
-    ready_seen: std::sync::Mutex<BTreeSet<String>>,
+    vouched: std::sync::Mutex<Recent<()>>,
+    ready_seen: std::sync::Mutex<Recent<()>>,
     /// Sellers whose last deposit failed; the next selected request quotes again.
     requote: std::sync::Mutex<BTreeSet<String>>,
     /// Seller: the models each buyer named in its Hello. A buyer that named
@@ -307,6 +336,12 @@ pub struct Engine {
     wanted: std::sync::Mutex<Recent<Recent<()>>>,
     /// Buyer: the models this node asked each seller to quote.
     asked: std::sync::Mutex<Recent<Recent<()>>>,
+    /// Buyer: request IDs with an active `Settlement` payment in flight, so
+    /// periodic recovery and duplicate `Settlement` frames never stack waiters.
+    settlement_inflight: std::sync::Mutex<BTreeSet<String>>,
+    /// Buyer: per-request periodic `Recover` backoff `(attempts, next_allowed_at)`
+    /// so unknown IDs back off and stop spamming sellers.
+    buyer_recover_backoff: std::sync::Mutex<Recent<(u32, std::time::Instant)>>,
     /// Buyer: the one unconsumed admission currently in flight or awaiting
     /// dispatch for each `(seller, model)`. Prevents a seller from flooding
     /// concurrent unsolicited admissions before the current ticket is used.
@@ -352,7 +387,7 @@ impl Engine {
         directory: &std::path::Path,
     ) -> Result<Self> {
         Ok(Self {
-            known: Default::default(),
+            known: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             quote_locks: Default::default(),
             deposit_failed_times: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             paid_inflight: Default::default(),
@@ -362,11 +397,13 @@ impl Engine {
             gate_waiters: Default::default(),
             inflight_exchanges: Default::default(),
             connected: Default::default(),
-            vouched: Default::default(),
-            ready_seen: Default::default(),
+            vouched: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
+            ready_seen: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
             requote: Default::default(),
             wanted: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             asked: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            settlement_inflight: Default::default(),
+            buyer_recover_backoff: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             buyer_inflight: Default::default(),
             buyer_unpriced: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             free_peers: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
@@ -403,7 +440,7 @@ impl Engine {
     /// return `Message::Ready` for the buyer so neither side stays stuck.
     pub(crate) async fn refresh_receipts(&self) -> Result<Vec<(String, Message)>> {
         let receipts = self.service.ledger.unpaid_metered_invoices()?;
-        let due = self.receipt_schedule.lock().unwrap().reserve(
+        let due = self.receipt_schedule.lock_unpoisoned().reserve(
             receipts
                 .iter()
                 .map(|receipt| receipt.invoice.payment_hash.clone()),
@@ -518,8 +555,8 @@ impl Engine {
     }
 
     pub async fn channel(&self, peer: &str, message: Message) -> Result<Vec<Message>> {
-        self.known.lock().unwrap().insert(peer.into());
-        self.free_peers.lock().unwrap().remove(peer);
+        self.known.lock_unpoisoned().insert(peer);
+        self.free_peers.lock_unpoisoned().remove(peer);
         match message {
             Message::Hello { version, models } => self.receive_hello(peer, version, models),
             Message::Quote => self.quote(peer, None).await,
@@ -587,7 +624,7 @@ impl Engine {
     fn receive_unpriced(&self, peer: &str, model: String) -> Result<Vec<Message>> {
         if model.len() <= MODEL_NAME_BYTES {
             let now = std::time::Instant::now();
-            let mut unpriced = self.buyer_unpriced.lock().unwrap();
+            let mut unpriced = self.buyer_unpriced.lock_unpoisoned();
             let models = unpriced.touch(peer, || Recent::new(WANTED_MODELS));
             *models.touch(&model, || now) = now;
             drop(unpriced);
@@ -597,8 +634,7 @@ impl Engine {
     }
     fn is_buyer_unpriced(&self, peer: &str, model: &str) -> bool {
         self.buyer_unpriced
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .get(peer)
             .and_then(|models| models.get(model))
             .is_some_and(|at| at.elapsed() < self.unpriced_ttl)
@@ -606,7 +642,7 @@ impl Engine {
     /// Remove an expired `Unpriced` entry for `(peer, model)` and report
     /// whether one expired, so `peer_up_for` re-quotes the seller.
     fn clear_expired_unpriced(&self, peer: &str, model: &str) -> bool {
-        let mut unpriced = self.buyer_unpriced.lock().unwrap();
+        let mut unpriced = self.buyer_unpriced.lock_unpoisoned();
         let Some(models) = unpriced.map.get_mut(peer) else {
             return false;
         };
@@ -621,7 +657,7 @@ impl Engine {
         }
     }
     fn is_free_peer_cached(&self, peer: &str) -> bool {
-        self.free_peers.lock().unwrap().get(peer).is_some()
+        self.free_peers.lock_unpoisoned().get(peer).is_some()
     }
     #[cfg(test)]
     pub(crate) fn set_free_peer_probe(&mut self, probe: std::time::Duration) {
@@ -635,12 +671,7 @@ impl Engine {
     /// concurrent waits for the same admission id.
     async fn receive_paid(&self, peer: &str, id: String) -> Result<Vec<Message>> {
         self.owner(peer, &id)?;
-        if !self
-            .paid_inflight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.clone())
-        {
+        if !self.paid_inflight.lock_unpoisoned().insert(id.clone()) {
             return Ok(vec![]);
         }
         let _inflight = PaidInflightGuard {
@@ -733,7 +764,7 @@ impl Engine {
             .take(WANTED_MODELS)
             .filter(|model| model.len() <= MODEL_NAME_BYTES)
             .collect();
-        let mut wanted = self.wanted.lock().unwrap();
+        let mut wanted = self.wanted.lock_unpoisoned();
         let scope = wanted.touch(peer, || Recent::new(WANTED_MODELS));
         for model in models {
             // A full scope makes room for the newest name, so a newly
@@ -759,6 +790,17 @@ impl Engine {
             self.service.ledger.is_metered_dispatched(&id)?,
             "settlement for undispatched admission"
         );
+        if !self
+            .settlement_inflight
+            .lock_unpoisoned()
+            .insert(id.clone())
+        {
+            return Ok(vec![]);
+        }
+        let _inflight = PaidInflightGuard {
+            set: &self.settlement_inflight,
+            id: id.clone(),
+        };
         let final_invoice = bill.invoice.clone();
         let settled = self
             .service
@@ -777,6 +819,7 @@ impl Engine {
             settled.bill_msat,
         );
         self.service.finish_metered(&id).await?;
+        self.buyer_recover_backoff.lock_unpoisoned().remove(&id);
         Ok(vec![Message::Paid { id }])
     }
     /// Reserve the one unconsumed admission slot for `(peer, model)`. Replays
@@ -789,7 +832,7 @@ impl Engine {
     /// `ready_ids` when acquiring `buyer_inflight`.
     fn claim_buyer_admission(&self, peer: &str, model: &str, id: &str) -> Result<bool> {
         let key = (peer.to_owned(), model.to_owned());
-        let mut inflight = self.buyer_inflight.lock().unwrap();
+        let mut inflight = self.buyer_inflight.lock_unpoisoned();
         if let Some(existing) = inflight.get(&key) {
             if existing == id {
                 return Ok(false);
@@ -801,7 +844,7 @@ impl Engine {
                 bail!("admission already pending for this model");
             }
         }
-        if let Some(queue) = self.ready_ids.lock().unwrap().get(&key) {
+        if let Some(queue) = self.ready_ids.lock_unpoisoned().get(&key) {
             for ready in queue {
                 if ready != id
                     && matches!(
@@ -819,7 +862,7 @@ impl Engine {
 
     fn release_buyer_admission(&self, peer: &str, model: &str, id: &str) {
         let key = (peer.to_owned(), model.to_owned());
-        let mut inflight = self.buyer_inflight.lock().unwrap();
+        let mut inflight = self.buyer_inflight.lock_unpoisoned();
         if inflight.get(&key).map(String::as_str) == Some(id) {
             inflight.remove(&key);
         }
@@ -862,10 +905,14 @@ impl Engine {
             self.buy_peers.contains(peer) || self.connected.is_connected(peer),
             "seller not authorized"
         );
+        ensure!(
+            !terms.id.is_empty() && terms.id.len() <= MAX_ADMISSION_ID_BYTES,
+            "invalid admission id length"
+        );
         // The seller may quote a model this node never asked it for (a Quote
         // that overtook its Hello, or an older seller). Pay only for the
         // models asked; with none asked, an unsolicited admission is not paid.
-        if let Some(models) = self.buyer_unpriced.lock().unwrap().map.get_mut(peer) {
+        if let Some(models) = self.buyer_unpriced.lock_unpoisoned().map.get_mut(peer) {
             models.remove(&terms.model);
         }
         if let Message::Hello { models, .. } = self.hello(peer)
@@ -978,7 +1025,7 @@ impl Engine {
                         &error.context("deposit failed; quoting again"),
                     );
                     // The ledger already closed the request as failed with its charge.
-                    self.requote.lock().unwrap().insert(peer.into());
+                    self.requote.lock_unpoisoned().insert(peer.into());
                     return Ok(vec![Message::DepositFailed { id: terms.id }]);
                 }
             }
@@ -994,20 +1041,21 @@ impl Engine {
         ensure!(terms.peer == peer, "ready from wrong seller");
         // Older sellers still emit `Ready` in response to a post-settlement
         // `Paid`. Ignore closed or already-dispatched tickets silently so
-        // mixed-version peers do not log errors or create phantom tickets.
+        // mixed-version peers do not log errors or create phantom tickets, even
+        // if `ready_seen` has evicted the ID.
         if self.service.ledger.request_state(&id)?.as_deref() != Some("approved")
             || self.service.ledger.is_metered_dispatched(&id)?
         {
             return Ok(vec![]);
         }
-        if self.ready_seen.lock().unwrap().insert(id.clone()) {
+        if self.ready_seen.lock_unpoisoned().insert(&id) {
             let key = (peer.to_owned(), terms.model);
-            let mut ready_ids = self.ready_ids.lock().unwrap();
+            let mut ready_ids = self.ready_ids.lock_unpoisoned();
             let queue = ready_ids.entry(key.clone()).or_default();
             if queue.len() < MAX_READY_PER_MODEL {
                 queue.push_back(id);
                 drop(ready_ids);
-                self.buyer_ready.lock().unwrap().insert(key);
+                self.buyer_ready.lock_unpoisoned().insert(key);
                 self.changed.notify_waiters();
             }
         }
@@ -1015,7 +1063,7 @@ impl Engine {
     }
     /// Record that `model` is wanted from `peer`; true when it was not before.
     fn ask(&self, peer: &str, model: &str) -> bool {
-        let mut asked = self.asked.lock().unwrap();
+        let mut asked = self.asked.lock_unpoisoned();
         let models = asked.touch(peer, || Recent::new(WANTED_MODELS));
         let new = models.get(model).is_none();
         models.touch(model, || ());
@@ -1023,7 +1071,7 @@ impl Engine {
     }
     /// Forget that `model` was asked of `peer`.
     fn unask(&self, peer: &str, model: &str) {
-        if let Some(models) = self.asked.lock().unwrap().map.get_mut(peer) {
+        if let Some(models) = self.asked.lock_unpoisoned().map.get_mut(peer) {
             models.remove(model);
         }
     }
@@ -1042,8 +1090,7 @@ impl Engine {
     fn hello(&self, peer: &str) -> Message {
         let models = self
             .asked
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .get(peer)
             .map(|models| models.map.keys().cloned().collect())
             .unwrap_or_default();
@@ -1088,7 +1135,7 @@ impl Engine {
                 refusal_sentence(peer, model, pricing, &ceiling, false)
             );
         }
-        self.refused.lock().unwrap().remove(&key);
+        self.refused.lock_unpoisoned().remove(&key);
         if let Some(ceiling) = self.buying.get(model) {
             ensure!(
                 pricing.cache_discount_percent >= ceiling.cache_discount_percent,
@@ -1101,6 +1148,50 @@ impl Engine {
             max_total_msat
         })
     }
+    fn allow_periodic_recover(&self, id: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut tracker = self.buyer_recover_backoff.lock_unpoisoned();
+        if let Some((attempts, next_at)) = tracker.get(id)
+            && (*attempts >= MAX_PERIODIC_RECOVER_ATTEMPTS || now < *next_at)
+        {
+            return false;
+        }
+        let entry = tracker.touch(id, || (0, now));
+        let delay = PERIODIC_RECOVER_BASE
+            .saturating_mul(1u32 << entry.0.min(7))
+            .min(PERIODIC_RECOVER_CAP);
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now + delay;
+        true
+    }
+    /// Periodically reconcile pending buyer charges (including manual sends)
+    /// and request recovery for dispatched, still-open admissions on connected
+    /// sellers so dropped settlements resolve without waiting for a reconnect.
+    pub(crate) async fn reconcile_buyer_tick(&self) -> Result<Vec<(String, Message)>> {
+        let approved = self.service.reconcile_buyer().await?.approved;
+        let mut replies = Vec::new();
+        for terms in approved {
+            if !self.connected.is_connected(&terms.peer) {
+                continue;
+            }
+            if !self.service.ledger.is_metered_dispatched(&terms.id)? {
+                continue;
+            }
+            if self
+                .settlement_inflight
+                .lock_unpoisoned()
+                .contains(&terms.id)
+            {
+                continue;
+            }
+            if !self.allow_periodic_recover(&terms.id) {
+                continue;
+            }
+            replies.push((terms.peer, Message::Recover { id: terms.id }));
+        }
+        Ok(replies)
+    }
+
     pub async fn peer_up(&self, peer: &str) -> Result<Vec<Message>> {
         self.peer_up_for(peer, None).await
     }
@@ -1124,18 +1215,17 @@ impl Engine {
             let new_model = model.is_some_and(|model| self.ask(peer, model));
             let expired_unpriced =
                 model.is_some_and(|model| self.clear_expired_unpriced(peer, model));
-            let requote = self.requote.lock().unwrap().remove(peer);
+            let requote = self.requote.lock_unpoisoned().remove(peer);
             if new_model || expired_unpriced || requote {
                 return Ok(self.scoped_quote(peer));
             }
             return Ok(vec![]);
         };
         let added = model.filter(|model| self.ask(peer, model));
-        self.requote.lock().unwrap().remove(peer);
+        self.requote.lock_unpoisoned().remove(peer);
         // The seller quotes every model again on a fresh connection.
         self.refused
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .retain(|(seller, _), _| seller != peer);
         let mut messages = Vec::new();
         // Observe uncertain payments before asking the authenticated seller for stored outcomes.
@@ -1170,16 +1260,15 @@ impl Engine {
         // Clear before `disconnect`: a new handshake cannot begin until the old one
         // is disconnected, so it never has its scope cleared, and an old handshake
         // that still writes after this is undone by `unask`.
-        self.asked.lock().unwrap().remove(peer);
-        self.wanted.lock().unwrap().remove(peer);
+        self.asked.lock_unpoisoned().remove(peer);
+        self.wanted.lock_unpoisoned().remove(peer);
         self.buyer_inflight
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .retain(|(seller, _), _| seller != peer);
-        self.buyer_unpriced.lock().unwrap().remove(peer);
-        self.free_peers.lock().unwrap().remove(peer);
+        self.buyer_unpriced.lock_unpoisoned().remove(peer);
+        self.free_peers.lock_unpoisoned().remove(peer);
         let cleared: Vec<String> = {
-            let mut ready_ids = self.ready_ids.lock().unwrap();
+            let mut ready_ids = self.ready_ids.lock_unpoisoned();
             let mut removed = Vec::new();
             ready_ids.retain(|(seller, _), ids| {
                 if seller == peer {
@@ -1192,21 +1281,19 @@ impl Engine {
             removed
         };
         self.buyer_ready
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .retain(|(seller, _)| seller != peer);
         if !cleared.is_empty() {
-            let mut seen = self.ready_seen.lock().unwrap();
+            let mut seen = self.ready_seen.lock_unpoisoned();
             for id in cleared {
                 seen.remove(&id);
             }
         }
-        self.known.lock().unwrap().remove(peer);
+        self.known.lock_unpoisoned().remove(peer);
         self.connected.disconnect(peer);
         // A later connection quotes again; until then requests reach `peer_up`.
         self.refused
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .retain(|(seller, _), _| seller != peer);
     }
     fn owner(&self, peer: &str, id: &str) -> Result<()> {
@@ -1217,10 +1304,7 @@ impl Engine {
         Ok(())
     }
     fn allow_peer_refresh(&self, peer: &str, now: std::time::Instant) -> bool {
-        let mut tracker = self
-            .peer_refresh_times
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut tracker = self.peer_refresh_times.lock_unpoisoned();
         let times = tracker.touch(peer, VecDeque::new);
         while times
             .front()
@@ -1237,10 +1321,7 @@ impl Engine {
     fn allow_recover_refresh(&self, peer: &str, id: &str) -> bool {
         let now = std::time::Instant::now();
         {
-            let mut tracker = self
-                .recover_last
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut tracker = self.recover_last.lock_unpoisoned();
             if let Some(last) = tracker.get(id)
                 && now.saturating_duration_since(*last) < RECOVER_COOLDOWN
             {
@@ -1256,10 +1337,7 @@ impl Engine {
     fn allow_paid_recover_refresh(&self, peer: &str, id: &str) -> bool {
         let now = std::time::Instant::now();
         {
-            let mut tracker = self
-                .paid_refresh_last
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut tracker = self.paid_refresh_last.lock_unpoisoned();
             if let Some(last) = tracker.get(id)
                 && now.saturating_duration_since(*last) < RECOVER_COOLDOWN
             {
@@ -1274,7 +1352,7 @@ impl Engine {
     }
     fn allow_deposit_failed(&self, peer: &str) -> bool {
         let now = std::time::Instant::now();
-        let mut tracker = self.deposit_failed_times.lock().unwrap();
+        let mut tracker = self.deposit_failed_times.lock_unpoisoned();
         let times = tracker.touch(peer, VecDeque::new);
         while times
             .front()
@@ -1290,7 +1368,7 @@ impl Engine {
     }
     async fn quote_lock(&self, peer: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
-            let mut locks = self.quote_locks.lock().unwrap();
+            let mut locks = self.quote_locks.lock_unpoisoned();
             locks.retain(|_, weak| weak.strong_count() > 0);
             if let Some(existing) = locks.get(peer).and_then(std::sync::Weak::upgrade) {
                 existing
@@ -1310,8 +1388,7 @@ impl Engine {
         let mut replies = vec![];
         let wanted: Option<BTreeSet<String>> = self
             .wanted
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .get(peer)
             .map(|models| models.map.keys().cloned().collect());
         let pricing = self.service.ledger.pricing()?;
@@ -1415,7 +1492,7 @@ impl Engine {
             .request_terms(id)?
             .context("unknown ready ticket")?;
         ensure!(terms.peer == peer, "ready from wrong seller");
-        Ok(self.vouched.lock().unwrap().insert(id.into()))
+        Ok(self.vouched.lock_unpoisoned().insert(id))
     }
     /// Buyer: the decision for a selected backend this node may not buy from
     /// right now, or `None` when it may and should dispatch. A ready ticket
@@ -1427,7 +1504,7 @@ impl Engine {
             return None;
         }
         let key = (peer.to_owned(), model.to_owned());
-        if self.buyer_ready.lock().unwrap().contains(&key)
+        if self.buyer_ready.lock_unpoisoned().contains(&key)
             || self
                 .service
                 .ledger
@@ -1442,7 +1519,7 @@ impl Engine {
     /// full or the model name is implausibly long (a seller can send any name).
     /// An existing entry is always refreshed.
     fn record_refusal(&self, key: (String, String), pricing: &Pricing) {
-        let mut refused = self.refused.lock().unwrap();
+        let mut refused = self.refused.lock_unpoisoned();
         // Expired entries free their room first, so invented names cannot hold
         // the record full for the life of a connection.
         refused.retain(|_, (_, at)| at.elapsed() < REFUSAL_TTL);
@@ -1511,7 +1588,7 @@ impl Engine {
     /// now allows them, forget the refusal and quote the seller again.
     pub fn rate_refusal(&self, peer: &str, model: &str) -> Result<Option<OpenAiExchangeDecision>> {
         let key = (peer.to_owned(), model.to_owned());
-        let entry = self.refused.lock().unwrap().get(&key).cloned();
+        let entry = self.refused.lock_unpoisoned().get(&key).cloned();
         let Some((pricing, at)) = entry else {
             return Ok(None);
         };
@@ -1522,8 +1599,8 @@ impl Engine {
                 self.rate_refused(peer, model, &pricing, ceiling, false),
             ));
         }
-        self.refused.lock().unwrap().remove(&key);
-        self.requote.lock().unwrap().insert(peer.into());
+        self.refused.lock_unpoisoned().remove(&key);
+        self.requote.lock_unpoisoned().insert(peer.into());
         Ok(None)
     }
     /// The refusal for a claimed ready ticket whose terms exceed the current
@@ -1586,12 +1663,12 @@ impl Engine {
     fn pop_ready_ticket(&self, key: &(String, String)) -> Option<String> {
         loop {
             let id = {
-                let mut ready_ids = self.ready_ids.lock().unwrap();
+                let mut ready_ids = self.ready_ids.lock_unpoisoned();
                 let queue = ready_ids.get_mut(key)?;
                 let id = queue.pop_front()?;
                 if queue.is_empty() {
                     ready_ids.remove(key);
-                    self.buyer_ready.lock().unwrap().remove(key);
+                    self.buyer_ready.lock_unpoisoned().remove(key);
                 }
                 id
             };
@@ -1615,12 +1692,11 @@ impl Engine {
     }
     fn push_ready_ticket_front(&self, key: (String, String), id: String) {
         self.ready_ids
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .entry(key.clone())
             .or_default()
             .push_front(id);
-        self.buyer_ready.lock().unwrap().insert(key);
+        self.buyer_ready.lock_unpoisoned().insert(key);
         // Wake a concurrent request that missed the ticket while this one held
         // it, so it is not left to the 28 s wait.
         self.changed.notify_waiters();
@@ -1670,13 +1746,13 @@ impl Engine {
                 return Ok(OpenAiExchangeDecision::default());
             }
             if !self.buy_peers.contains(peer)
-                && !self.known.lock().unwrap().contains(peer)
+                && !self.known.lock_unpoisoned().contains(peer)
                 && self.is_free_peer_cached(peer)
             {
                 return Ok(OpenAiExchangeDecision::default());
             }
             let probing_unknown =
-                !self.buy_peers.contains(peer) && !self.known.lock().unwrap().contains(peer);
+                !self.buy_peers.contains(peer) && !self.known.lock_unpoisoned().contains(peer);
             let wait_until = if probing_unknown {
                 (start + self.free_peer_probe).min(until)
             } else {
@@ -1684,10 +1760,10 @@ impl Engine {
             };
             if tokio::time::timeout_at(wait_until, notified).await.is_err() {
                 if probing_unknown
-                    && !self.known.lock().unwrap().contains(peer)
+                    && !self.known.lock_unpoisoned().contains(peer)
                     && start.elapsed() >= self.free_peer_probe
                 {
-                    self.free_peers.lock().unwrap().touch(peer, || ());
+                    self.free_peers.lock_unpoisoned().touch(peer, || ());
                     return Ok(OpenAiExchangeDecision::default());
                 }
                 if tokio::time::Instant::now() >= until {
@@ -1697,10 +1773,7 @@ impl Engine {
         }
     }
     fn try_enter_gate_wait(&self, peer: &str, ticketless: bool) -> Option<GateWaiterGuard<'_>> {
-        let mut waiters = self
-            .gate_waiters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut waiters = self.gate_waiters.lock_unpoisoned();
         let peer_count = waiters.per_peer.get(peer).copied().unwrap_or(0);
         if waiters.total >= MAX_GATE_WAITERS_TOTAL || peer_count >= MAX_GATE_WAITERS_PER_PEER {
             return None;
@@ -1744,7 +1817,7 @@ impl Engine {
             let Some(peer) = event["requested_by_node_id"].as_str() else {
                 return Ok(decision);
             };
-            if !self.known.lock().unwrap().contains(peer) {
+            if !self.known.lock_unpoisoned().contains(peer) {
                 return Ok(decision);
             }
             // Don't park a strike-blocked peer for 28 s unless it already has a
@@ -1770,10 +1843,7 @@ impl Engine {
     }
     fn inflight_exchange_count(&self, peer: &str) -> u64 {
         let snapshot: Vec<(String, String, std::time::Instant)> = {
-            let inflight = self
-                .inflight_exchanges
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let inflight = self.inflight_exchanges.lock_unpoisoned();
             inflight
                 .get(peer)
                 .map(|entries| {
@@ -1796,10 +1866,7 @@ impl Engine {
             }
         }
         if !stale.is_empty() {
-            let mut inflight = self
-                .inflight_exchanges
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut inflight = self.inflight_exchanges.lock_unpoisoned();
             if let Some(entries) = inflight.get_mut(peer) {
                 for exchange in stale {
                     entries.remove(&exchange);
@@ -1819,17 +1886,13 @@ impl Engine {
     }
     fn note_inflight_exchange(&self, peer: &str, exchange: &str, id: String) {
         self.inflight_exchanges
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_unpoisoned()
             .entry(peer.to_owned())
             .or_default()
             .insert(exchange.to_owned(), (id, std::time::Instant::now()));
     }
     fn finish_inflight_exchange(&self, peer: &str, exchange: &str) {
-        let mut inflight = self
-            .inflight_exchanges
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inflight = self.inflight_exchanges.lock_unpoisoned();
         if let Some(exchanges) = inflight.get_mut(peer) {
             exchanges.remove(exchange);
             if exchanges.is_empty() {

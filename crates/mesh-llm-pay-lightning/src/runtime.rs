@@ -249,6 +249,7 @@ async fn start(
     engine.lifecycle.attach(context.owned());
     engine.start().await?;
     observe_receipts(Arc::downgrade(&engine), Some(context.owned()));
+    reconcile_buyer_loop(Arc::downgrade(&engine), Some(context.owned()));
     Ok(())
 }
 
@@ -521,6 +522,49 @@ pub(crate) fn observe_receipts(
                 Ok(Ok(replies)) => {
                     if let Some(context) = context.as_mut() {
                         for (peer, message) in replies {
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                send(context, &peer, &message),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => record_error(&error),
+                                Err(error) => record_error(&anyhow::Error::new(error)),
+                            }
+                        }
+                    }
+                }
+                Ok(Err(error)) => record_error(&error),
+                Err(error) => record_error(&anyhow::Error::new(error)),
+            }
+        }
+    });
+}
+
+pub(crate) fn reconcile_buyer_loop(
+    engine: std::sync::Weak<Engine>,
+    mut context: Option<PluginContext<'static>>,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Let startup settle before the first periodic reconciliation tick.
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let Some(engine) = engine.upgrade() else {
+                break;
+            };
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(25),
+                engine.reconcile_buyer_tick(),
+            )
+            .await
+            {
+                Ok(Ok(messages)) => {
+                    if let Some(context) = context.as_mut() {
+                        for (peer, message) in messages {
                             match tokio::time::timeout(
                                 std::time::Duration::from_secs(5),
                                 send(context, &peer, &message),
