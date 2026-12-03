@@ -26,7 +26,7 @@ impl MeteredUsage {
         let cached_tokens = match usage.get("prompt_tokens_details") {
             None | Some(Value::Null) => 0,
             Some(details) => match details.as_object()?.get("cached_tokens") {
-                None => 0,
+                None | Some(Value::Null) => 0,
                 Some(value) => value.as_u64()?,
             },
         };
@@ -152,6 +152,16 @@ mod tests {
             Some(MeteredUsage {
                 prompt_tokens: 0,
                 completion_tokens: 0,
+                cached_tokens: 0,
+            })
+        );
+        assert_eq!(
+            MeteredUsage::from_response(
+                &json!({"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":null}}})
+            ),
+            Some(MeteredUsage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
                 cached_tokens: 0,
             })
         );

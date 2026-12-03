@@ -352,3 +352,24 @@ async fn fund_honors_fixed_amount_and_rejects_zero() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn manual_send_still_succeeds_after_automatic_daily_budget_is_spent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let wallet = Arc::new(MockWallet::default());
+    let service = PaymentService::with_provider(dir.path(), wallet.clone())?;
+    automatic(&service)?;
+    // Exhaust the 1000 msat automatic daily inference budget.
+    service
+        .await_authorization(&terms("inference", 1000))
+        .await?;
+    service
+        .pay_charge(&charge("inference", 0, 12, 990, 1100))
+        .await?;
+    assert_eq!(service.ledger.available_budget(crate::now_ms())?, 0);
+    // Manual operator wallet send must still work (just like in free_only mode).
+    let manual = invoice(13, 500);
+    service.control(send(&manual)).await?;
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
