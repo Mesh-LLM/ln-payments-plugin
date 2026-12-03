@@ -168,6 +168,15 @@ impl PaymentService {
             .metered_owner(request_id)?
             .context("unknown metered request")?;
         self.metered_refresh(request_id).await?;
+        self.serve_recover_cached(request_id).await
+    }
+
+    /// Return the stored outcome of `request_id` without querying the wallet,
+    /// used when a peer repeats `Recover` within its pacing cooldown.
+    pub async fn serve_recover_cached(&self, request_id: &str) -> Result<ServeRecoverResponse> {
+        self.ledger
+            .metered_owner(request_id)?
+            .context("unknown metered request")?;
         let settlement = self.ledger.metered_settlement(request_id)?;
         Ok(match settlement.status {
             MeteredStatus::Admitted => ServeRecoverResponse::Pending,

@@ -317,6 +317,20 @@ impl Ledger {
             .unwrap_or(false))
     }
 
+    /// Whether `id` is still in the open `'admitted'` state (not finalized or
+    /// abandoned).
+    pub fn metered_is_admitted(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT state='admitted' FROM metered_requests WHERE id=?",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// Owning peer, for authenticated recovery.
     pub fn metered_owner(&self, id: &str) -> Result<Option<String>> {
         Ok(self

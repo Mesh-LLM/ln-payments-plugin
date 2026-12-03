@@ -276,6 +276,11 @@ async fn run_with_setup(
     let metadata = payment_metadata(&name, version, manifest);
     let operations = control_operations(slot.clone());
     let messages = slot.clone();
+    let dispatcher = ChannelDispatcher::new(
+        MAX_DETACHED_CHANNEL_TASKS,
+        MAX_PEER_QUEUED_TASKS,
+        MAX_DISPATCH_PEERS,
+    );
     let events = slot.clone();
     let startup = slot.clone();
     let engine = slot.clone();
@@ -312,19 +317,14 @@ async fn run_with_setup(
         })
         .on_channel_message(move |message, context| {
             let slot = messages.clone();
+            let dispatcher = dispatcher.clone();
             let mut context = context.owned();
             Box::pin(async move {
                 let engine = engine_of(&slot)?;
-                let detached = serde_json::from_slice::<Message>(&message.body).is_ok_and(|body| {
-                    matches!(
-                        body,
-                        Message::Settlement { .. }
-                            | Message::Recover { .. }
-                            | Message::Paid { .. }
-                            | Message::Admission { .. }
-                            | Message::Quote
-                    )
-                });
+                let peer = message.source_peer_id.clone();
+                let lane = serde_json::from_slice::<Message>(&message.body)
+                    .map(|body| message_lane(&body))
+                    .unwrap_or(DispatchLane::Inline);
                 let work = async move {
                     let result: Result<()> = async {
                         ensure!(message.channel == CHANNEL, "unexpected channel");
@@ -364,7 +364,7 @@ async fn run_with_setup(
                     }
                     result
                 };
-                dispatch_channel_work(detached, work).await
+                dispatch_channel_work(&dispatcher, &peer, lane, work).await
             })
         })
         .on_mesh_event(move |event, context| {
@@ -554,16 +554,166 @@ async fn replenish(
     Ok(())
 }
 
+const MAX_DETACHED_CHANNEL_TASKS: usize = 64;
+const MAX_PEER_QUEUED_TASKS: usize = 32;
+const MAX_DISPATCH_PEERS: usize = 1024;
+const IDLE_PEER_WORKER_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+type BoxChannelWork = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DispatchLane {
+    Inline,
+    /// Seller-side inbound work (`Quote`, `Paid`, `Recover`).
+    Seller,
+    /// Buyer-side / settlement inbound work (`Settlement`, `Admission`, `Abandoned`).
+    Buyer,
+}
+
+fn message_lane(body: &Message) -> DispatchLane {
+    match body {
+        Message::Quote | Message::Paid { .. } | Message::Recover { .. } => DispatchLane::Seller,
+        Message::Settlement { .. } | Message::Admission { .. } | Message::Abandoned { .. } => {
+            DispatchLane::Buyer
+        }
+        Message::Hello { .. }
+        | Message::Ready { .. }
+        | Message::DepositFailed { .. }
+        | Message::Unpriced { .. } => DispatchLane::Inline,
+    }
+}
+
+/// Bounded per-peer mailbox backed by a lane-level concurrency semaphore.
+///
+/// Each peer gets its own bounded FIFO queue so reconnect bursts (such as many
+/// `Recover` messages) queue cleanly instead of dropping, while a flooding peer
+/// only fills its own queue and can never starve honest peers or drop work on
+/// the separate buyer/settlement lane.
+#[derive(Clone)]
+struct LaneDispatcher {
+    global: Arc<tokio::sync::Semaphore>,
+    peers: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, tokio::sync::mpsc::Sender<BoxChannelWork>>,
+        >,
+    >,
+    peer_queue_cap: usize,
+    max_peers: usize,
+}
+
+impl LaneDispatcher {
+    fn new(global_concurrency: usize, peer_queue_cap: usize, max_peers: usize) -> Self {
+        Self {
+            global: Arc::new(tokio::sync::Semaphore::new(global_concurrency)),
+            peers: Arc::new(std::sync::Mutex::default()),
+            peer_queue_cap,
+            max_peers,
+        }
+    }
+
+    fn enqueue(&self, peer: &str, mut work: BoxChannelWork) -> bool {
+        for _ in 0..2 {
+            let sender = {
+                let mut peers = self
+                    .peers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(existing) = peers.get(peer)
+                    && !existing.is_closed()
+                {
+                    existing.clone()
+                } else {
+                    if peers.len() >= self.max_peers {
+                        peers.retain(|_, tx| !tx.is_closed());
+                        if peers.len() >= self.max_peers {
+                            return false;
+                        }
+                    }
+                    let (tx, rx) = tokio::sync::mpsc::channel(self.peer_queue_cap);
+                    peers.insert(peer.to_owned(), tx.clone());
+                    self.spawn_worker(peer.to_owned(), tx.clone(), rx);
+                    tx
+                }
+            };
+            match sender.try_send(work) {
+                Ok(()) => return true,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return false,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(returned)) => {
+                    work = returned;
+                }
+            }
+        }
+        false
+    }
+
+    fn spawn_worker(
+        &self,
+        peer: String,
+        tx: tokio::sync::mpsc::Sender<BoxChannelWork>,
+        mut rx: tokio::sync::mpsc::Receiver<BoxChannelWork>,
+    ) {
+        let global = self.global.clone();
+        let peers = self.peers.clone();
+        tokio::spawn(async move {
+            loop {
+                match tokio::time::timeout(IDLE_PEER_WORKER_TTL, rx.recv()).await {
+                    Ok(Some(work)) => {
+                        let Ok(_permit) = global.clone().acquire_owned().await else {
+                            break;
+                        };
+                        let _ = work.await;
+                    }
+                    Ok(None) | Err(_) => {
+                        let mut guard = peers
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.get(&peer).is_some_and(|cur| cur.same_channel(&tx)) {
+                            guard.remove(&peer);
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[derive(Clone)]
+struct ChannelDispatcher {
+    seller: LaneDispatcher,
+    buyer: LaneDispatcher,
+}
+
+impl ChannelDispatcher {
+    fn new(global_concurrency: usize, peer_queue_cap: usize, max_peers: usize) -> Self {
+        Self {
+            seller: LaneDispatcher::new(global_concurrency, peer_queue_cap, max_peers),
+            buyer: LaneDispatcher::new(global_concurrency, peer_queue_cap, max_peers),
+        }
+    }
+}
+
 async fn dispatch_channel_work(
-    detached: bool,
+    dispatcher: &ChannelDispatcher,
+    peer: &str,
+    lane: DispatchLane,
     work: impl std::future::Future<Output = Result<()>> + Send + 'static,
 ) -> Result<()> {
-    if detached {
-        // Charges are durable; submissions retain the service payment lock.
-        tokio::spawn(work);
-        Ok(())
-    } else {
-        work.await
+    match lane {
+        DispatchLane::Inline => work.await,
+        DispatchLane::Seller | DispatchLane::Buyer => {
+            let target = match lane {
+                DispatchLane::Seller => &dispatcher.seller,
+                DispatchLane::Buyer => &dispatcher.buyer,
+                DispatchLane::Inline => unreachable!(),
+            };
+            if !target.enqueue(peer, Box::pin(work)) {
+                record_error(&anyhow::anyhow!(
+                    "dropped detached channel message from {peer}: peer queue full"
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -658,25 +808,105 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn settlement_does_not_hold_ordered_handler() {
+        let dispatcher = ChannelDispatcher::new(4, 8, 16);
         let (release, blocked) = tokio::sync::oneshot::channel();
         let (finished, completion) = tokio::sync::oneshot::channel();
-        dispatch_channel_work(true, async move {
+        dispatch_channel_work(&dispatcher, "peer-a", DispatchLane::Buyer, async move {
             blocked.await?;
             let _ = finished.send(());
             Ok(())
         })
         .await
         .unwrap();
-        dispatch_channel_work(false, async { Ok(()) })
-            .await
-            .unwrap();
+        dispatch_channel_work(&dispatcher, "peer-a", DispatchLane::Inline, async {
+            Ok(())
+        })
+        .await
+        .unwrap();
         release.send(()).unwrap();
         completion.await.unwrap();
         assert!(
-            dispatch_channel_work(false, async { anyhow::bail!("failure") })
-                .await
-                .is_err()
+            dispatch_channel_work(&dispatcher, "peer-a", DispatchLane::Inline, async {
+                anyhow::bail!("failure")
+            })
+            .await
+            .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn detached_channel_queues_isolate_peers_lanes_and_reconnect_bursts() {
+        assert_eq!(
+            message_lane(&Message::Abandoned { id: "x".into() }),
+            DispatchLane::Buyer
+        );
+        assert_eq!(
+            message_lane(&Message::Recover { id: "x".into() }),
+            DispatchLane::Seller
+        );
+        // Even with a tiny seller concurrency cap (1), a seller flooder filling
+        // its own queue cannot block an honest buyer settlement or drop a
+        // queued burst from an honest peer.
+        let dispatcher = ChannelDispatcher::new(1, 20, 16);
+        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        dispatch_channel_work(&dispatcher, "flooder", DispatchLane::Seller, async move {
+            let _ = entered_tx.send(());
+            let _ = blocked.await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        entered_rx.await.unwrap();
+
+        // Buyer lane (Settlement) is completely isolated from the saturated
+        // seller lane and completes immediately.
+        let (buyer_done, buyer_rx) = tokio::sync::oneshot::channel();
+        dispatch_channel_work(
+            &dispatcher,
+            "honest-seller",
+            DispatchLane::Buyer,
+            async move {
+                let _ = buyer_done.send(());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), buyer_rx)
+            .await
+            .expect("buyer settlement must not be blocked by seller lane")
+            .unwrap();
+
+        // An honest reconnect burst of 16 Recover messages queues without drops.
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (burst_done, burst_rx) = tokio::sync::oneshot::channel();
+        let burst_done = Arc::new(std::sync::Mutex::new(Some(burst_done)));
+        for _ in 0..16 {
+            let ran = ran.clone();
+            let burst_done = burst_done.clone();
+            dispatch_channel_work(
+                &dispatcher,
+                "honest-buyer",
+                DispatchLane::Seller,
+                async move {
+                    if ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 16
+                        && let Some(tx) = burst_done.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let _ = release.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(1), burst_rx)
+            .await
+            .expect("all 16 queued Recover messages must complete")
+            .unwrap();
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 16);
     }
 
     #[test]
