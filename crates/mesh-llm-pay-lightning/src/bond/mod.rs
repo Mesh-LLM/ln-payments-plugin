@@ -8,13 +8,20 @@
 //! confirmed payment of its amount proves is the one published, and a newer
 //! one takes its place once proven. A proof stays accepted after its lock
 //! passes, so nothing renews the bond.
+//! `bond_exit` sweeps every bond whose lock has passed back in one
+//! transaction, the published one too, as its proof stays accepted after
+//! the sweep; repeating it replaces a sweep that has not confirmed at a
+//! higher fee.
 mod esplora;
 pub mod evidence;
+mod exit;
 mod script;
 
 use anyhow::{Context, Result, ensure};
 use bitcoin::{
-    Address, Network, OutPoint, ScriptBuf, Transaction, consensus,
+    Address, Network, OutPoint, ScriptBuf, Transaction,
+    address::NetworkUnchecked,
+    consensus,
     key::{Keypair, Secp256k1},
 };
 use esplora::{Chain, Esplora};
@@ -37,6 +44,12 @@ pub const VERIFIER_HANDLER: &str = "verify_peer_evidence";
 const STATE_FILE: &str = "bond.json";
 const KEY_FILE: &str = "bond-key";
 
+/// The confirmation target of a sweep, in blocks.
+const TARGET_BLOCKS: u16 = 6;
+/// A sweep may pay at most a tenth of what it spends in fees: a wrong
+/// estimate or a mistyped rate must not spend the bond, which can wait for
+/// fees to drop.
+const MAX_FEE_DIVISOR: u64 = 10;
 /// The least a bond holds: sweeping it back, about 130 vB, then costs at
 /// most a tenth of it at 1 sat/vB.
 const MIN_BOND_SAT: u64 = 1_500;
@@ -130,6 +143,46 @@ fn days(seconds: u64) -> u64 {
     seconds / 86_400
 }
 
+/// When `lock` passes, as seen at `now`.
+fn unlock_time(lock: u32, now: u64) -> String {
+    let (amount, unit) = match u64::from(lock).saturating_sub(now) {
+        left if left >= 2 * 86_400 => (left.div_ceil(86_400), "days"),
+        left if left >= 2 * 3600 => (left.div_ceil(3600), "hours"),
+        left if left > 60 => (left.div_ceil(60), "minutes"),
+        _ => (1, "minute"),
+    };
+    format!(
+        "in about {amount} {unit}, at {} (Unix time {lock})",
+        utc(lock)
+    )
+}
+
+/// `time`, Unix seconds, as a UTC date and time to the minute.
+fn utc(time: u32) -> String {
+    let time = u64::from(time);
+    let (days, seconds) = (time / 86_400, time % 86_400);
+    // Days since 1970 to a civil date (Howard Hinnant's algorithm).
+    let shifted = days + 719_468;
+    let era = shifted / 146_097;
+    let day_of_era = shifted % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        seconds / 3600,
+        seconds % 3600 / 60
+    )
+}
+
 impl Config {
     /// Decides another provider's bond from configuration alone.
     pub fn verify_peer(
@@ -164,6 +217,17 @@ pub enum Command {
     BondStatus,
     /// Make sure the node has a bond, locking one if none is in use.
     BondLock(Lock),
+    /// Sweep every output of every bond whose lock has passed to
+    /// `address`, the wallet's own by default, in one transaction. Repeated
+    /// while that sweep has not confirmed, it replaces it at a higher fee
+    /// rate, to the same destination unless `address` names another.
+    BondExit {
+        #[serde(default)]
+        address: Option<String>,
+        /// The current estimate by default.
+        #[serde(default)]
+        fee_rate_sat_vb: Option<u64>,
+    },
 }
 
 /// What `bond_lock` is asked for.
@@ -280,6 +344,8 @@ struct BondView<'a> {
     published: Option<usize>,
     /// This node.
     node_id: Option<&'a str>,
+    /// Whether a sweep waiting to confirm spends an output of it.
+    sweeping: bool,
 }
 
 /// Where a bond stands; the README says what each state calls for.
@@ -291,13 +357,10 @@ fn bond_state(view: BondView<'_>) -> &'static str {
         unlocked,
         published,
         node_id,
+        sweeping,
     } = view;
     if unlocked {
-        return match listed {
-            None => "unknown",
-            Some([]) => "empty",
-            Some(_) => "unlocked",
-        };
+        return unlocked_state(listed, sweeping);
     }
     if node_id.is_some_and(|node_id| !node_id.eq_ignore_ascii_case(&bond.node_id)) {
         return "other_node";
@@ -351,6 +414,25 @@ async fn pay(
         Err(PayError::NotSubmitted(error) | PayError::Uncertain(error)) => {
             (None, Some(format!("{error:#}")))
         }
+    }
+}
+
+/// The state of a bond whose lock has passed, from what its address
+/// `listed`, and whether a sweep waiting to confirm takes funds from it:
+/// `unlocked` while it holds what bond_exit can sweep, or a payment yet to
+/// confirm, and `empty` once only dust, too little to sweep, or nothing is
+/// left.
+fn unlocked_state(listed: Option<&[esplora::Utxo]>, sweeping: bool) -> &'static str {
+    if sweeping {
+        return "sweeping";
+    }
+    let Some(utxos) = listed else {
+        return "unknown";
+    };
+    if exit::sweepable_sat(utxos) > 0 || exit::unconfirmed(utxos) > 0 {
+        "unlocked"
+    } else {
+        "empty"
     }
 }
 
@@ -533,10 +615,29 @@ impl Bonds {
         )?)
     }
 
+    /// The output script of `address`, which must be on this network.
+    fn script_of(&self, address: &str) -> Result<ScriptBuf> {
+        Ok(address
+            .parse::<Address<NetworkUnchecked>>()
+            .with_context(|| format!("{address} is not a Bitcoin address"))?
+            .require_network(self.config.network)
+            .with_context(|| {
+                format!(
+                    "{address} is not an address on {}, this node's network",
+                    self.config.network
+                )
+            })?
+            .script_pubkey())
+    }
+
     pub async fn control(&self, command: Command, service: &PaymentService) -> Result<Value> {
         let answer = match command {
             Command::BondStatus => self.status().await?,
             Command::BondLock(asked) => self.lock(service, asked).await?,
+            Command::BondExit {
+                address,
+                fee_rate_sat_vb,
+            } => self.exit(service, address, fee_rate_sat_vb).await?,
         };
         self.wake.notify_one();
         Ok(answer)
@@ -678,6 +779,9 @@ impl Bonds {
             .await
             .ok();
         let unlocked = self.now() >= u64::from(bond.lock);
+        let (sweeping, _) = self
+            .waiting_at(id, Some(&address.to_string()), unlocked, &mut Vec::new())
+            .await;
         let kind = bond_state(BondView {
             id,
             bond,
@@ -685,6 +789,7 @@ impl Bonds {
             unlocked,
             published: state.proof(node_id).map(|(id, _)| id),
             node_id: Some(node_id),
+            sweeping,
         });
         // The wallet is opened only to ask about a payment it may have made,
         // so one that is down does not hide the rest of the answer.
@@ -778,6 +883,7 @@ impl Bonds {
         let now = self.now();
         let (mut locked_sat, mut unlocked_sat) = (0u64, 0u64);
         let mut bonds = Vec::new();
+        let mut waiting = Vec::new();
         for (index, bond) in state.bonds.iter().enumerate() {
             let id = index + 1;
             // Without the bond key there is no address, but the rest of the
@@ -801,8 +907,14 @@ impl Bonds {
                     .fold(0, u64::saturating_add)
             });
             let unlocked = now >= u64::from(bond.lock);
+            let (sweeping, unswept) = self
+                .waiting_at(id, address.as_ref().ok(), unlocked, &mut waiting)
+                .await;
             if unlocked {
-                unlocked_sat = unlocked_sat.saturating_add(received.unwrap_or(0));
+                let sweepable = listed
+                    .as_ref()
+                    .map_or(0, |utxos| exit::sweepable_sat(utxos));
+                unlocked_sat = unlocked_sat.saturating_add(sweepable);
             } else {
                 locked_sat = locked_sat.saturating_add(received.unwrap_or(0));
             }
@@ -813,6 +925,7 @@ impl Bonds {
                 unlocked,
                 published: proven_id,
                 node_id: node_id.as_deref(),
+                sweeping,
             });
             let outputs = listed.as_ref().ok().map(|utxos| {
                 utxos
@@ -839,7 +952,11 @@ impl Bonds {
                 "unlocked": unlocked,
                 "proven": bond.evidence.is_some(),
                 "outputs": outputs,
-                "outputs_error": listed.as_ref().err().map(|error| format!("{error:#}")),
+                "outputs_error": listed
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("{error:#}")),
+                "sweeps_error": unswept,
             }));
         }
         let desired = proof.map(|(_, evidence)| evidence.clone());
@@ -886,6 +1003,7 @@ impl Bonds {
             "state_directory": self.directory,
             // What this node asks of other sellers, not what is asked of it.
             "requirement_of_providers": self.config.providers,
+            "sweeps": exit::waiting_status(&waiting),
         }))
     }
 
@@ -1069,7 +1187,7 @@ mod tests {
     use super::*;
     use bitcoin::address::NetworkUnchecked;
     use bitcoin::merkle_tree::MerkleBlock;
-    use std::sync::Arc;
+    use std::sync::{Arc, atomic::Ordering::Relaxed};
 
     fn request(evidence: Value, mesh_id: &str, node_id: String) -> PeerEvidenceVerificationRequest {
         PeerEvidenceVerificationRequest {
@@ -1156,13 +1274,23 @@ mod tests {
                 ..
             })
         ));
+        let outpoint = format!("{}:1", "11".repeat(32));
         for unknown in [
             json!({"command": "bond_lock", "minimum_sat": 1}),
             json!({"command": "bond_pay", "bond": 1}),
             json!({"command": "bond_bump", "fee_rate_sat_vb": 80}),
+            // Every unlocked bond is swept, so no output is named.
+            json!({"command": "bond_exit", "outpoint": outpoint}),
         ] {
             assert!(serde_json::from_value::<Command>(unknown).is_err());
         }
+        assert!(matches!(
+            serde_json::from_value(json!({"command": "bond_exit", "fee_rate_sat_vb": 80})).unwrap(),
+            Command::BondExit {
+                address: None,
+                fee_rate_sat_vb: Some(80)
+            }
+        ));
         // A seller's default bond meets the default requirement with a day
         // to spare.
         let config = Config::default();
@@ -1186,6 +1314,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unlock_times_carry_a_utc_date() {
+        assert_eq!(utc(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc(951_782_400), "2000-02-29 00:00 UTC");
+        assert_eq!(utc(1_900_000_000), "2030-03-17 17:46 UTC");
+        let when = unlock_time(1_900_000_000, 1_900_000_000 - 3 * 86_400);
+        assert_eq!(
+            when,
+            "in about 3 days, at 2030-03-17 17:46 UTC (Unix time 1900000000)"
+        );
+    }
+
+    #[test]
+    fn unlock_times_read_in_days_hours_or_minutes() {
+        // A second short still reads as the whole day.
+        assert!(unlock_time(1_000_000, 1_000_000 - 3 * 86_400 + 1).starts_with("in about 3 days"));
+        assert!(unlock_time(1_000_000, 1_000_000 - 5 * 3600).starts_with("in about 5 hours"));
+        assert!(unlock_time(1_000_000, 1_000_000 - 90).starts_with("in about 2 minutes"));
+    }
+
     /// Locks a bond the operator pays, beside any in use.
     fn lock_command() -> Command {
         Command::BondLock(Lock {
@@ -1193,6 +1341,13 @@ mod tests {
             new: true,
             ..Default::default()
         })
+    }
+
+    fn exit_command(address: &Address, fee_rate_sat_vb: Option<u64>) -> Command {
+        Command::BondExit {
+            address: Some(address.to_string()),
+            fee_rate_sat_vb,
+        }
     }
 
     #[tokio::test]
@@ -1289,16 +1444,44 @@ mod tests {
     }
 
     /// A chain of the transactions it was given.
+    /// A mined one confirms, a later spend of an output replaces an earlier
+    /// unconfirmed one, and a spend whose lock the median time past has not
+    /// passed is refused.
     #[derive(Default)]
     struct FakeChain(std::sync::Mutex<FakeState>);
     #[derive(Default)]
     struct FakeState {
         txs: Vec<(Transaction, Option<(String, MerkleBlock)>)>,
+        mtp: u64,
+        /// 1.5 sat/vB unless set.
+        fee: Option<f64>,
         payments: u8,
         /// Whether its server fails to answer.
         down: bool,
         /// How long its server takes to list an address.
         slow: Option<std::time::Duration>,
+        /// Whether its server refuses to list unspent outputs, as for an
+        /// address flooded with dust.
+        flooded: bool,
+    }
+    impl FakeState {
+        /// The output `outpoint` names, among the transactions it knows.
+        fn output(&self, outpoint: &OutPoint) -> Option<bitcoin::TxOut> {
+            self.txs
+                .iter()
+                .find(|(tx, _)| tx.compute_txid() == outpoint.txid)
+                .and_then(|(tx, _)| tx.output.get(outpoint.vout as usize).cloned())
+        }
+        /// What `tx` pays in fees, if it knows every output it spends.
+        fn fee_of(&self, tx: &Transaction) -> Option<u64> {
+            let spent = tx
+                .input
+                .iter()
+                .map(|input| Some(self.output(&input.previous_output)?.value.to_sat()))
+                .sum::<Option<u64>>()?;
+            let paid: u64 = tx.output.iter().map(|output| output.value.to_sat()).sum();
+            Some(spent - paid)
+        }
     }
     impl FakeChain {
         /// A wallet pays `value` to `address`, unconfirmed.
@@ -1323,8 +1506,16 @@ mod tests {
                 self.mine_tx(&tx, time);
             }
         }
+        /// Mines `tx`, dropping whatever unconfirmed spends one of its
+        /// outputs.
         fn mine_tx(&self, tx: &Transaction, time: u64) {
             let mut state = self.0.lock().unwrap();
+            state
+                .txs
+                .retain(|(other, block)| block.is_some() || other == tx || !conflicts(other, tx));
+            if !state.txs.iter().any(|(other, _)| other == tx) {
+                state.txs.push((tx.clone(), None));
+            }
             let block = evidence::tests::mine(tx.compute_txid(), time as u32);
             let hash = block.header.block_hash().to_string();
             let entry = state.txs.iter_mut().find(|(other, _)| other == tx).unwrap();
@@ -1339,6 +1530,17 @@ mod tests {
                 .map(|(tx, _)| tx.clone())
                 .collect()
         }
+        fn set_fee(&self, fee: f64) {
+            self.0.lock().unwrap().fee = Some(fee);
+        }
+    }
+    /// Whether `a` and `b` spend an output in common.
+    fn conflicts(a: &Transaction, b: &Transaction) -> bool {
+        a.input.iter().any(|input| {
+            b.input
+                .iter()
+                .any(|other| other.previous_output == input.previous_output)
+        })
     }
     #[async_trait::async_trait]
     impl esplora::Chain for FakeChain {
@@ -1353,6 +1555,7 @@ mod tests {
             }
             let state = self.0.lock().unwrap();
             ensure!(!state.down, "server down");
+            ensure!(!state.flooded, "too many unspent outputs");
             let spent = |outpoint: OutPoint| {
                 state.txs.iter().any(|(tx, _)| {
                     tx.input
@@ -1399,6 +1602,92 @@ mod tests {
                 })
                 .context("not in a block")
         }
+        async fn pending(&self, address: &str) -> Result<Vec<esplora::Pending>> {
+            let script = address
+                .parse::<Address<NetworkUnchecked>>()?
+                .assume_checked()
+                .script_pubkey();
+            let state = self.0.lock().unwrap();
+            ensure!(!state.down, "server down");
+            let mut pending = Vec::new();
+            for (tx, _) in state.txs.iter().filter(|(_, block)| block.is_none()) {
+                let spends: Vec<_> = tx
+                    .input
+                    .iter()
+                    .filter_map(|input| {
+                        let output = state.output(&input.previous_output)?;
+                        (output.script_pubkey == script).then(|| script::Prevout {
+                            outpoint: input.previous_output,
+                            value_sat: output.value.to_sat(),
+                        })
+                    })
+                    .collect();
+                if spends.is_empty() {
+                    continue;
+                }
+                pending.push(esplora::Pending {
+                    txid: tx.compute_txid(),
+                    spends,
+                    fee_sat: state.fee_of(tx).unwrap_or(0),
+                    rate_sat_vb: state.fee_of(tx).unwrap_or(0).div_ceil(tx.vsize() as u64),
+                    value_sat: tx.output[0].value.to_sat(),
+                    destination: Address::from_script(
+                        &tx.output[0].script_pubkey,
+                        Network::Regtest,
+                    )
+                    .ok()
+                    .map(|address| address.to_string()),
+                });
+            }
+            Ok(pending)
+        }
+        async fn unspent(&self, outpoint: &OutPoint) -> Result<bool> {
+            let state = self.0.lock().unwrap();
+            ensure!(state.output(outpoint).is_some(), "unknown output");
+            Ok(!state.txs.iter().any(|(tx, _)| {
+                tx.input
+                    .iter()
+                    .any(|input| input.previous_output == *outpoint)
+            }))
+        }
+        async fn median_time_past(&self) -> Result<u64> {
+            Ok(self.0.lock().unwrap().mtp)
+        }
+        async fn fee_rate(&self, _: u16) -> Result<f64> {
+            Ok(self.0.lock().unwrap().fee.unwrap_or(1.5))
+        }
+        async fn broadcast(&self, tx: &Transaction) -> Result<()> {
+            let mut state = self.0.lock().unwrap();
+            ensure!(
+                u64::from(tx.lock_time.to_consensus_u32()) < state.mtp,
+                "non-final"
+            );
+            if !state.txs.iter().any(|(other, _)| other == tx) {
+                // As a node does, a replacement pays more than what it
+                // replaces, by its own size, at a higher rate (BIP 125).
+                let fee = state.fee_of(tx).context("unknown inputs")?;
+                let vsize = tx.vsize() as u64;
+                let mut replaced_fee = 0;
+                for (other, _) in state
+                    .txs
+                    .iter()
+                    .filter(|(other, block)| block.is_none() && conflicts(other, tx))
+                {
+                    let other_fee = state.fee_of(other).context("unknown inputs")?;
+                    ensure!(
+                        fee * other.vsize() as u64 > other_fee * vsize,
+                        "insufficient fee rate"
+                    );
+                    replaced_fee += other_fee;
+                }
+                ensure!(fee >= replaced_fee + vsize, "insufficient fee");
+                state
+                    .txs
+                    .retain(|(other, block)| block.is_some() || !conflicts(other, tx));
+                state.txs.push((tx.clone(), None));
+            }
+            Ok(())
+        }
     }
 
     fn accepts(evidence: &Evidence) -> Result<()> {
@@ -1412,10 +1701,12 @@ mod tests {
 
     /// A regtest seller on a fake chain.
     struct Harness {
-        _directory: tempfile::TempDir,
+        directory: tempfile::TempDir,
         bonds: Bonds,
         chain: Arc<FakeChain>,
         service: PaymentService,
+        /// Where its bonds are swept.
+        home: Address,
     }
 
     fn harness() -> Harness {
@@ -1429,11 +1720,21 @@ mod tests {
         let _ = bonds.chain.set(chain.clone());
         bonds.set_node_id(Some(evidence::tests::node().to_uppercase()));
         let service = PaymentService::open(directory.path()).unwrap();
+        let home = Address::p2tr(
+            &Secp256k1::new(),
+            Keypair::from_seckey_slice(&Secp256k1::new(), &[3; 32])
+                .unwrap()
+                .x_only_public_key()
+                .0,
+            None,
+            Network::Regtest,
+        );
         Harness {
-            _directory: directory,
+            directory,
             bonds,
             chain,
             service,
+            home,
         }
     }
 
@@ -1450,6 +1751,16 @@ mod tests {
         async fn lock(&self) -> String {
             let answer = self.control(lock_command()).await.unwrap();
             answer["bond"]["address"].as_str().unwrap().to_owned()
+        }
+        /// Sets the clock to `at`.
+        fn clock(&self, at: u64) {
+            self.bonds.skew.store(at - now(), Relaxed);
+        }
+        /// Moves past bond `id`'s lock, on the clock and on the chain.
+        async fn unlock(&self, id: usize) {
+            let lock = u64::from(self.bonds.state.lock().await.bonds[id - 1].lock);
+            self.clock(lock + 60);
+            self.chain.0.lock().unwrap().mtp = lock + 1;
         }
     }
 
@@ -1572,9 +1883,7 @@ mod tests {
         // Past its lock, what is left can be swept back.
         h.bonds.set_node_id(Some(evidence::tests::node()));
         let lock = u64::from(h.bonds.state.lock().await.bonds[1].lock);
-        h.bonds
-            .skew
-            .store(lock + 60 - now(), std::sync::atomic::Ordering::Relaxed);
+        h.clock(lock + 60);
         let status = h.bonds.status().await.unwrap();
         assert_eq!(state(&status, 0), "unlocked");
         assert_eq!(status["bonds"][0]["unlocked"], true);
@@ -1585,7 +1894,7 @@ mod tests {
     async fn bond_lock_says_what_to_back_up_and_what_falls_short() {
         let h = harness();
         let answer = h.control(lock_command()).await.unwrap();
-        let directory = h._directory.path();
+        let directory = h.directory.path();
         assert_eq!(
             answer["back_up"],
             json!([directory.join(KEY_FILE), directory.join(STATE_FILE)])
@@ -1764,9 +2073,7 @@ mod tests {
         h.chain.mine(now());
         // The node first looks only once the lock has passed.
         let lock = u64::from(h.bonds.state.lock().await.bonds[0].lock);
-        h.bonds
-            .skew
-            .store(lock + 60 - now(), std::sync::atomic::Ordering::Relaxed);
+        h.clock(lock + 60);
         h.bonds.tick().await.unwrap();
         let (id, proof) = h.proof().await.expect("proven after its lock");
         assert_eq!(id, 1);
@@ -1913,11 +2220,394 @@ mod tests {
         assert_eq!(h.proof().await.unwrap().0, 2);
     }
 
+    #[tokio::test]
+    async fn a_bond_is_swept_once_unlocked_and_a_rerun_replaces_the_sweep() {
+        let h = harness();
+        let address = h.lock().await;
+        let payment = h.chain.fund(&address, 50_000);
+        let paid = OutPoint::new(payment.compute_txid(), 1);
+        h.chain.mine(h.bonds.now());
+        h.bonds.tick().await.unwrap();
+        let (_, proof) = h.proof().await.unwrap();
+        let exit = |rate| exit_command(&h.home, rate);
+
+        // It cannot be swept before its lock passes, on the clock and then
+        // on the chain.
+        let error = h.control(exit(None)).await.unwrap_err();
+        assert!(
+            error.to_string().contains("unlocks in about 31 days"),
+            "{error:#}"
+        );
+        h.unlock(1).await;
+        let lock = u64::from(h.bonds.state.lock().await.bonds[0].lock);
+        // The chain's median time past must be beyond the lock, not at it.
+        h.chain.0.lock().unwrap().mtp = lock;
+        let error = h.control(exit(None)).await.unwrap_err();
+        assert!(
+            error.to_string().contains("not yet past the lock"),
+            "{error:#}"
+        );
+        h.chain.0.lock().unwrap().mtp = lock + 1;
+        h.bonds.tick().await.unwrap();
+        assert!(h.chain.mempool().is_empty(), "nothing sweeps on its own");
+
+        // The sweep pays the estimate, and the status shows it waiting.
+        h.chain.set_fee(4.4);
+        let answer = h.control(exit(None)).await.unwrap();
+        let [sweep] = h.chain.mempool().try_into().unwrap();
+        let fee = 4 * sweep.vsize() as u64;
+        assert_eq!(
+            answer,
+            json!({
+                "txid": sweep.compute_txid().to_string(),
+                "amount_sat": 50_000 - fee,
+                "fee_sat": fee,
+                "fee_rate_sat_vb": 4,
+                "destination": h.home.to_string(),
+                "bond_ids": [1],
+                "replaced_txids": [],
+                "incomplete": null,
+            })
+        );
+        let status = h.bonds.status().await.unwrap();
+        assert_eq!(
+            status["sweeps"][0]["txid"],
+            sweep.compute_txid().to_string()
+        );
+        assert_eq!(status["sweeps"][0]["bond_ids"], json!([1]));
+        assert_eq!(status["sweeps"][0]["fee_rate_sat_vb"], 4);
+        assert_eq!(status["sweeps"][0]["destination"], h.home.to_string());
+        assert_eq!(status["bonds"][0]["state"], "sweeping");
+        assert_eq!(sweep.input[0].previous_output, paid);
+        assert_eq!(sweep.output[0].script_pubkey, h.home.script_pubkey());
+        assert_eq!(
+            sweep.output[0].value.to_sat(),
+            50_000 - 4 * sweep.vsize() as u64
+        );
+
+        // Run again, it replaces the sweep, which needs a higher rate, and
+        // takes what arrived meanwhile too.
+        let error = h.control(exit(None)).await.unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("waits to confirm at 4"), "{error}");
+        assert!(error.contains("from 5 to"), "{error}");
+        let late = h.chain.fund(&address, 20_000);
+        h.chain.mine_tx(&late, h.bonds.now());
+        let answer = h.control(exit(Some(20))).await.unwrap();
+        assert_eq!(
+            answer["replaced_txids"],
+            json!([sweep.compute_txid().to_string()])
+        );
+        let [bumped] = h.chain.mempool().try_into().unwrap();
+        assert_eq!(bumped.input.len(), 2);
+        assert_eq!(bumped.input[0].previous_output, paid);
+
+        // The chain drops it: nothing is kept, so the next run sweeps the
+        // same outputs again.
+        h.chain
+            .0
+            .lock()
+            .unwrap()
+            .txs
+            .retain(|(tx, _)| *tx != bumped);
+        let status = h.bonds.status().await.unwrap();
+        assert_eq!(status["sweeps"], json!([]));
+        assert_eq!(status["bonds"][0]["state"], "unlocked");
+        h.control(exit(Some(2))).await.unwrap();
+        let [again] = h.chain.mempool().try_into().unwrap();
+        assert_eq!(again.input.len(), 2);
+
+        // Once it confirms, the bond is still listed, now empty, and its
+        // proof still published.
+        h.chain.mine_tx(&again, h.bonds.now());
+        let status = h.bonds.status().await.unwrap();
+        assert_eq!(status["sweeps"], json!([]));
+        assert_eq!(status["bonds"][0]["state"], "empty");
+        assert_eq!(status["bonds"][0]["outputs"], json!([]));
+        assert_eq!(h.proof().await.unwrap().1, proof);
+        assert!(accepts(&proof).is_ok());
+        let error = h.control(exit(None)).await.unwrap_err();
+        assert!(error.to_string().contains("nothing to sweep"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_key_from_another_backup_sweeps_nothing() {
+        let h = harness();
+        let address = h.lock().await;
+        h.chain.fund(&address, 50_000);
+        h.chain.mine(h.bonds.now());
+        h.bonds.tick().await.unwrap();
+        h.unlock(1).await;
+        let other = Keypair::from_seckey_slice(&Secp256k1::new(), &[9; 32]).unwrap();
+        h.bonds
+            .write(KEY_FILE, hex::encode(other.secret_bytes()).as_bytes())
+            .unwrap();
+        let error = h.control(exit_command(&h.home, Some(2))).await.unwrap_err();
+        assert!(error.to_string().contains("not bond 1's key"), "{error:#}");
+        assert!(h.chain.mempool().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_flooded_address_still_sweeps_its_proven_output() {
+        let h = harness();
+        let address = h.lock().await;
+        let paid = OutPoint::new(h.chain.fund(&address, 50_000).compute_txid(), 1);
+        h.chain.mine(h.bonds.now());
+        h.bonds.tick().await.unwrap();
+        h.unlock(1).await;
+        // The server refuses to list the address, as one flooded with dust,
+        // and the answer says so.
+        h.chain.0.lock().unwrap().flooded = true;
+        let answer = h.control(exit_command(&h.home, Some(2))).await.unwrap();
+        let [sweep] = h.chain.mempool().try_into().unwrap();
+        assert_eq!(sweep.input.len(), 1);
+        assert_eq!(sweep.input[0].previous_output, paid);
+        assert!(answer["incomplete"].is_string(), "{answer}");
+        // Waiting to confirm, it is found and replaced, not swept twice.
+        h.control(exit_command(&h.home, Some(3))).await.unwrap();
+        let [bumped] = h.chain.mempool().try_into().unwrap();
+        assert_ne!(bumped, sweep);
+        assert_eq!(bumped.input[0].previous_output, paid);
+        // Once it confirms, nothing is left.
+        h.chain.mine_tx(&bumped, h.bonds.now());
+        let error = h.control(exit_command(&h.home, Some(3))).await.unwrap_err();
+        assert!(error.to_string().contains("nothing to sweep"), "{error:#}");
+    }
+    #[tokio::test]
+    async fn one_sweep_takes_every_unlocked_bond_and_leaves_locked_ones_and_dust() {
+        let h = harness();
+        // Too small to prove, a payment still comes back after the lock;
+        // dust beside it, worth less than its fee, is left where it is.
+        let first = h.lock().await;
+        let short = OutPoint::new(h.chain.fund(&first, 30_000).compute_txid(), 1);
+        let dust = OutPoint::new(h.chain.fund(&first, 100).compute_txid(), 1);
+        let second = h.lock().await;
+        let proven = OutPoint::new(h.chain.fund(&second, 50_000).compute_txid(), 1);
+        // A bond locked for longer stays locked.
+        let answer = h
+            .control(Command::BondLock(Lock {
+                lock_seconds: Some(60 * 86_400),
+                fund_from_wallet: Some(false),
+                new: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let third = answer["bond"]["address"].as_str().unwrap().to_owned();
+        let locked = OutPoint::new(h.chain.fund(&third, 50_000).compute_txid(), 1);
+        h.chain.mine(h.bonds.now());
+        h.bonds.tick().await.unwrap();
+        h.unlock(2).await;
+
+        let answer = h.control(exit_command(&h.home, Some(2))).await.unwrap();
+        // The largest first.
+        assert_eq!(answer["bond_ids"], json!([1, 2]));
+        let [sweep] = h.chain.mempool().try_into().unwrap();
+        let inputs: Vec<_> = sweep
+            .input
+            .iter()
+            .map(|input| input.previous_output)
+            .collect();
+        assert_eq!(inputs, vec![proven, short]);
+        assert!(!inputs.contains(&dust) && !inputs.contains(&locked));
+        assert_eq!(answer["fee_sat"], 80_000 - sweep.output[0].value.to_sat());
+        assert_eq!(
+            h.bonds.status().await.unwrap()["sweeps"][0]["fee_sat"],
+            answer["fee_sat"]
+        );
+
+        // Replaced at a higher rate, the sweep of both bonds is found at
+        // either address.
+        let answer = h.control(exit_command(&h.home, Some(3))).await.unwrap();
+        assert_eq!(
+            answer["replaced_txids"],
+            json!([sweep.compute_txid().to_string()])
+        );
+        let [sweep] = h.chain.mempool().try_into().unwrap();
+
+        // Once that sweep confirms, a late payment to an unlocked bond is
+        // swept on its own, and the locked bond once its lock passes.
+        h.chain.mine_tx(&sweep, h.bonds.now());
+        let late = OutPoint::new(h.chain.fund(&first, 20_000).compute_txid(), 1);
+        h.chain.mine(h.bonds.now());
+        h.control(exit_command(&h.home, Some(2))).await.unwrap();
+        let [again] = h.chain.mempool().try_into().unwrap();
+        assert_eq!(again.input[0].previous_output, late);
+        assert_eq!(again.input.len(), 1);
+        h.chain.mine_tx(&again, h.bonds.now());
+        h.unlock(3).await;
+        h.control(exit_command(&h.home, Some(2))).await.unwrap();
+        let [last] = h.chain.mempool().try_into().unwrap();
+        assert_eq!(last.input[0].previous_output, locked);
+    }
+
+    #[tokio::test]
+    async fn dust_waits_rather_than_push_a_sweep_over_the_fee_cap() {
+        let h = harness();
+        let address = h.lock().await;
+        let paid = OutPoint::new(h.chain.fund(&address, 50_000).compute_txid(), 1);
+        // Anyone can send dust to a proven bond's address.
+        for _ in 0..120 {
+            h.chain.fund(&address, 100);
+        }
+        h.chain.mine(h.bonds.now());
+        h.unlock(1).await;
+        h.control(exit_command(&h.home, Some(1))).await.unwrap();
+        let [sweep] = h.chain.mempool().try_into().unwrap();
+        assert_eq!(sweep.input[0].previous_output, paid);
+        let total: u64 = 50_000 + 100 * (sweep.input.len() as u64 - 1);
+        let fee = total - sweep.output[0].value.to_sat();
+        assert!(fee * MAX_FEE_DIVISOR <= total, "{fee} of {total}");
+        assert_eq!(sweep.input.len(), 1, "the dust is left");
+    }
+
+    #[tokio::test]
+    async fn one_sweep_takes_at_most_its_share_and_the_rest_wait() {
+        let h = harness();
+        let address = h.lock().await;
+        for _ in 0..exit::MAX_SWEEP_INPUTS + 5 {
+            h.chain.fund(&address, 2_000);
+        }
+        h.chain.mine(h.bonds.now());
+        h.unlock(1).await;
+        h.control(exit_command(&h.home, Some(1))).await.unwrap();
+        let [sweep] = h.chain.mempool().try_into().unwrap();
+        assert_eq!(sweep.input.len(), exit::MAX_SWEEP_INPUTS);
+        h.chain.mine_tx(&sweep, h.bonds.now());
+        h.control(exit_command(&h.home, Some(1))).await.unwrap();
+        let [rest] = h.chain.mempool().try_into().unwrap();
+        assert_eq!(rest.input.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn nothing_to_sweep_says_why() {
+        let h = harness();
+        // A bond locked briefly and never paid does not count as the next to
+        // unlock; the funded one does.
+        h.control(Command::BondLock(Lock {
+            lock_seconds: Some(86_400),
+            fund_from_wallet: Some(false),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let status = h.bonds.status().await.unwrap();
+        assert_eq!(status["bonds"][0]["state"], "awaiting_payment");
+        let funded = h.lock().await;
+        h.chain.fund(&funded, 50_000);
+        h.chain.mine(h.bonds.now());
+        h.unlock(1).await;
+        let error = h.control(exit_command(&h.home, Some(2))).await.unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("next bond that holds funds unlocks in about 30 days"),
+            "{error}"
+        );
+
+        // A payment waiting to confirm is said to, not missed.
+        let first = h.bonds.state.lock().await.bonds[0].clone();
+        let first_address = h.bonds.address(&first).unwrap().to_string();
+        let waiting = h.chain.fund(&first_address, 5_000);
+        let error = h.control(exit_command(&h.home, Some(2))).await.unwrap_err();
+        assert!(error.to_string().contains("wait to confirm"), "{error:#}");
+        h.chain
+            .0
+            .lock()
+            .unwrap()
+            .txs
+            .retain(|(tx, _)| *tx != waiting);
+
+        // Only dust unlocked: too small at any rate.
+        let first = h.bonds.state.lock().await.bonds[0].clone();
+        let dust_address = h.bonds.address(&first).unwrap().to_string();
+        h.chain.fund(&dust_address, 500);
+        h.chain.mine(h.bonds.now());
+        let error = h.control(exit_command(&h.home, Some(1))).await.unwrap_err();
+        assert!(error.to_string().contains("even at 1 sat/vB"), "{error:#}");
+        // The status does not ask to sweep it either.
+        let status = h.bonds.status().await.unwrap();
+        assert_eq!(status["bonds"][0]["state"], "empty");
+        assert_eq!(status["unlocked_sat"], 0);
+        // Too small at this rate, and the answer names one that works.
+        h.chain.fund(&dust_address, 2_000);
+        h.chain.mine(h.bonds.now());
+        let error = h.control(exit_command(&h.home, Some(2))).await.unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("nothing to sweep at 2 sat/vB"), "{error}");
+        assert!(error.contains("fee_rate_sat_vb of at most 1"), "{error}");
+        // At 1 sat/vB it is worth sweeping, and the status says it waits.
+        h.control(exit_command(&h.home, Some(1))).await.unwrap();
+        let status = h.bonds.status().await.unwrap();
+        assert_eq!(status["bonds"][0]["state"], "sweeping");
+        assert_eq!(status["sweeps"][0]["fee_rate_sat_vb"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_sweep_fee_over_a_tenth_of_its_amount_is_refused() {
+        let h = harness();
+        let address = h.lock().await;
+        h.chain.fund(&address, 50_000);
+        h.chain.mine(h.bonds.now());
+        h.unlock(1).await;
+        // At 60 sat/vB the fee would exceed 5,000 of the 50,000 sat.
+        h.chain.set_fee(60.0);
+        let error = h.control(exit_command(&h.home, None)).await.unwrap_err();
+        assert!(error.to_string().contains("a tenth"), "{error:#}");
+        assert!(h.chain.mempool().is_empty());
+        assert_eq!(h.bonds.status().await.unwrap()["sweeps"], json!([]));
+        let error = h.control(exit_command(&h.home, Some(0))).await.unwrap_err();
+        assert!(error.to_string().contains("at least 1"), "{error:#}");
+        h.control(exit_command(&h.home, Some(30))).await.unwrap();
+        // A replacement is held to the same cap.
+        let error = h
+            .control(exit_command(&h.home, Some(60)))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("a tenth"), "{error:#}");
+        let status = h.bonds.status().await.unwrap();
+        assert_eq!(status["sweeps"][0]["fee_rate_sat_vb"], 30);
+        // The answer says which rate replaces it.
+        let error = h
+            .control(exit_command(&h.home, Some(30)))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("from 31 to"), "{error:#}");
+    }
+
+    #[test]
+    fn the_smallest_bond_sweeps_at_1_sat_vb_within_the_fee_cap() {
+        assert!(validate_lock(MIN_BOND_SAT - 1, 86_400).is_err());
+        validate_lock(MIN_BOND_SAT, 86_400).unwrap();
+        let keypair = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap();
+        let node_id = evidence::tests::node();
+        let sweep = script::spend_bond_tx(script::BondSpend {
+            keypair: &keypair,
+            inputs: vec![script::BondInput {
+                bond: script::Prevout {
+                    outpoint: OutPoint::null(),
+                    value_sat: MIN_BOND_SAT,
+                },
+                lock: 1_900_000_000,
+                node_id: &node_id,
+            }],
+            destination: ScriptBuf::new_p2tr(
+                &Secp256k1::new(),
+                keypair.x_only_public_key().0,
+                None,
+            ),
+            fee_rate_sat_vb: 1,
+        })
+        .unwrap();
+        let fee = MIN_BOND_SAT - sweep.output[0].value.to_sat();
+        assert!(fee * MAX_FEE_DIVISOR <= MIN_BOND_SAT);
+    }
+
     /// A wallet that only sends on-chain, answering each send with the next
     /// scripted outcome, and hands out a fresh address each time.
     struct OnchainWallet {
         /// Whether it sends and receives on-chain.
         onchain: bool,
+        addresses: std::sync::atomic::AtomicU8,
         outcomes: std::sync::Mutex<Vec<&'static str>>,
         sends: std::sync::Mutex<Vec<(String, String, u64)>>,
     }
@@ -1962,6 +2652,13 @@ mod tests {
                 ..Default::default()
             }
         }
+        async fn onchain_address(&self) -> Result<String> {
+            ensure!(
+                self.onchain,
+                "the wallet does not support on-chain payments"
+            );
+            Ok(wallet_address(self.addresses.fetch_add(1, Relaxed)))
+        }
         async fn pay_onchain(
             &self,
             payment_id: &str,
@@ -1978,6 +2675,15 @@ mod tests {
                 _ => Err(PayError::Uncertain(anyhow::anyhow!("connection lost"))),
             }
         }
+    }
+
+    /// The `n`th address the wallet fake hands out.
+    fn wallet_address(n: u8) -> String {
+        let key = Keypair::from_seckey_slice(&Secp256k1::new(), &[5 + n; 32])
+            .unwrap()
+            .x_only_public_key()
+            .0;
+        Address::p2tr(&Secp256k1::new(), key, None, Network::Regtest).to_string()
     }
 
     /// A regtest seller on a fake chain whose wallet answers on-chain sends
@@ -2005,6 +2711,7 @@ mod tests {
             onchain,
             outcomes: std::sync::Mutex::new(outcomes),
             sends: Default::default(),
+            addresses: Default::default(),
         });
         let service = PaymentService::with_provider(directory.path(), wallet.clone()).unwrap();
         (directory, bonds, chain, wallet, service)
@@ -2154,8 +2861,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wallet_without_on_chain_leaves_paying_to_the_operator() {
-        let (_directory, bonds, _, wallet, service) = with_wallet(vec![], false);
+    async fn a_wallet_without_on_chain_leaves_paying_and_sweeping_to_the_operator() {
+        let (_directory, bonds, chain, wallet, service) = with_wallet(vec![], false);
         let funded = |fund_from_wallet| {
             Command::BondLock(Lock {
                 fund_from_wallet,
@@ -2176,6 +2883,84 @@ mod tests {
         let answer = bonds.control(funded(None), &service).await.unwrap();
         assert!(wallet.sends.lock().unwrap().is_empty());
         assert_eq!(answer["bond"]["state"], "awaiting_payment");
+        let address = answer["bond"]["address"].as_str().unwrap();
+        chain.fund(address, 50_000);
+        chain.mine(bonds.now());
+        let lock = u64::from(bonds.state.lock().await.bonds[0].lock);
+        bonds.skew.store(lock + 60 - now(), Relaxed);
+        chain.0.lock().unwrap().mtp = lock + 1;
+
+        // The sweep needs an address of another wallet.
+        let exit = |address: Option<String>| Command::BondExit {
+            address,
+            fee_rate_sat_vb: Some(2),
+        };
+        let error = bonds.control(exit(None), &service).await.unwrap_err();
+        assert!(format!("{error:#}").contains("pass address"), "{error:#}");
+        // Nor is a wallet that does not open waited for.
+        let elsewhere_directory = tempfile::tempdir().unwrap();
+        let never =
+            PaymentService::with_factory(elsewhere_directory.path(), Arc::new(NeverOpens)).unwrap();
+        let error = bonds.control(exit(None), &never).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the wallet gave no on-chain address (no wallet opened in time); pass address"
+        );
+        let elsewhere = wallet_address(9);
+        bonds
+            .control(exit(Some(elsewhere.clone())), &service)
+            .await
+            .unwrap();
+        let [sweep] = chain.mempool().try_into().unwrap();
+        assert_eq!(
+            sweep.output[0].script_pubkey,
+            bonds.script_of(&elsewhere).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exit_sweeps_to_the_wallet_and_a_replacement_never_moves_it_unasked() {
+        let (_directory, bonds, chain, _, service) = with_wallet(vec![], true);
+        let answer = bonds.control(lock_command(), &service).await.unwrap();
+        let address = answer["bond"]["address"].as_str().unwrap();
+        chain.fund(address, 50_000);
+        chain.mine(bonds.now());
+        let lock = u64::from(bonds.state.lock().await.bonds[0].lock);
+        bonds.skew.store(lock + 60 - now(), Relaxed);
+        chain.0.lock().unwrap().mtp = lock + 1;
+        let exit = |address: Option<String>, rate| Command::BondExit {
+            address,
+            fee_rate_sat_vb: Some(rate),
+        };
+        bonds.control(exit(None, 2), &service).await.unwrap();
+        let [sweep] = chain.mempool().try_into().unwrap();
+        let home = bonds.script_of(&wallet_address(0)).unwrap();
+        assert_eq!(sweep.output[0].script_pubkey, home);
+
+        // The wallet now gives another address: a replacement does not
+        // quietly move the funds there, nor take where the sweep it replaces
+        // pays from the server, but refuses and names both.
+        let error = bonds.control(exit(None, 3), &service).await.unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains(&wallet_address(0)), "{error}");
+        assert!(error.contains(&wallet_address(1)), "{error}");
+        assert_eq!(chain.mempool(), vec![sweep]);
+        bonds
+            .control(exit(Some(wallet_address(0)), 3), &service)
+            .await
+            .unwrap();
+        let [bumped] = chain.mempool().try_into().unwrap();
+        assert_eq!(bumped.output[0].script_pubkey, home);
+        let elsewhere = wallet_address(9);
+        bonds
+            .control(exit(Some(elsewhere.clone()), 4), &service)
+            .await
+            .unwrap();
+        let [redirected] = chain.mempool().try_into().unwrap();
+        assert_eq!(
+            redirected.output[0].script_pubkey,
+            bonds.script_of(&elsewhere).unwrap()
+        );
     }
 
     #[test]

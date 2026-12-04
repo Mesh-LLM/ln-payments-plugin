@@ -81,8 +81,8 @@ mesh-llm plugins call pay-lightning control --input '{"command":"transactions","
 Other commands include `fund`, `send`, `pending`, `policy`, `pricing`,
 `set_pricing`, `min_payment`, `admission_deposit`, `blocked` and `unblock`.
 See [ControlCommand](crates/mesh-llm-payments-types/src/control.rs) for inputs.
-A seller's Bitcoin bond commands, `bond_status` and `bond_lock`, are described
-in [Bitcoin bonds](crates/mesh-llm-pay-lightning/README.md#bitcoin-bonds).
+A seller's Bitcoin bond commands, `bond_status`, `bond_lock` and `bond_exit`,
+are described in [Bitcoin bonds](crates/mesh-llm-pay-lightning/README.md#bitcoin-bonds).
 
 State is stored under `~/.mesh-llm/payments/` by default, including configuration,
 the ledger, wallet identity and wallet-provider data. Do not replace funded
