@@ -142,15 +142,20 @@ struct BoundWallet {
     transport: Arc<dyn BindingTransport>,
     binding: String,
     directory: PathBuf,
-    /// Handle for the provider process the last setup bound to.
-    handle: std::sync::Mutex<String>,
-    /// Capabilities reported by the bound wallet's most recent `wallet_open`.
-    features: std::sync::Mutex<WalletFeatures>,
+    state: std::sync::Mutex<BoundState>,
     /// Serializes setups. After a provider restart every in-flight call is
     /// refused at once; only one of them should run the setup and pin check.
     open_lock: tokio::sync::Mutex<()>,
     uncertain_retry_base: std::time::Duration,
     uncertain_deadline_threshold: std::time::Duration,
+}
+/// What the last setup bound to, under one lock so a reader never mixes the
+/// handle of one setup with the features of another.
+struct BoundState {
+    /// Handle for the provider process the setup bound to.
+    handle: String,
+    /// Capabilities that process reported in its `wallet_open`.
+    features: WalletFeatures,
 }
 #[derive(Debug)]
 struct NotDispatched(String);
@@ -193,17 +198,17 @@ impl BoundWallet {
             transport,
             binding: binding.to_owned(),
             directory: directory.to_owned(),
-            handle: std::sync::Mutex::new(handle),
-            features: std::sync::Mutex::new(features),
+            state: std::sync::Mutex::new(BoundState { handle, features }),
             open_lock: tokio::sync::Mutex::new(()),
             uncertain_retry_base: UNCERTAIN_RETRY_BASE,
             uncertain_deadline_threshold: HOST_DEADLINE_RESET_THRESHOLD,
         })
     }
     fn current_handle(&self) -> String {
-        self.handle
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .handle
             .clone()
     }
     /// Set up the restarted provider again and re-verify the pinned identity,
@@ -216,13 +221,9 @@ impl BoundWallet {
         let (handle, features) =
             open_handle(&*self.transport, &self.binding, &self.directory, false).await?;
         *self
-            .handle
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = handle;
-        *self
-            .features
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = features;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = BoundState { handle, features };
         Ok(())
     }
     async fn call<T: Serialize, R: DeserializeOwned>(
@@ -366,9 +367,10 @@ impl WalletProvider for BoundWallet {
         .await
     }
     fn features(&self) -> WalletFeatures {
-        self.features
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .features
             .clone()
     }
 }
