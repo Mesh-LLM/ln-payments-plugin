@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Credit-first plugin protocol. A prepared admission is single-use and owner-bound.
+pub mod bond;
 mod connections;
 pub mod diagnostics;
 pub mod lifecycle;
@@ -378,6 +379,8 @@ pub struct Engine {
     pub cap_msat: u64,
     pub buying: BTreeMap<String, Pricing>,
     pub buy_peers: BTreeSet<String>,
+    /// This node's Bitcoin bonds.
+    pub bonds: Arc<bond::Bonds>,
 }
 impl Engine {
     pub fn new(
@@ -421,6 +424,9 @@ impl Engine {
             cap_msat,
             buying: BTreeMap::new(),
             buy_peers: BTreeSet::new(),
+            // `build_engine` replaces these with the configured bonds, so
+            // bond.json is read twice at startup.
+            bonds: Arc::new(bond::Bonds::new(bond::Config::default(), directory)?),
         })
     }
     /// Open the configured wallet during plugin startup, for either role. The

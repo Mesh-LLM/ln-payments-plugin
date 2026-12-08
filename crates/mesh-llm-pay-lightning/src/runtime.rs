@@ -21,6 +21,8 @@ pub(crate) fn manifest(header: &str) -> mesh_llm_plugin::proto::PluginManifest {
     hook.admission = true;
     hook.headers = vec![header.into()];
     hook.deadline_ms = 30_000;
+    // The node key a bond is bound to.
+    hook.read_identity_bundle = true;
     use mesh_llm_plugin::{
         config_boolean, config_integer, config_path, config_schema, config_setting, config_string,
     };
@@ -64,6 +66,10 @@ pub(crate) fn manifest(header: &str) -> mesh_llm_plugin::proto::PluginManifest {
                 )),
         )
         .item(hook)
+        .item(mesh_llm_plugin::peer_evidence::peer_evidence_verifier(
+            crate::bond::NAMESPACE,
+            crate::bond::VERIFIER_HANDLER,
+        ))
         .item(mesh_channel(CHANNEL))
         .item(mesh_llm_plugin::local_channel(crate::lifecycle::CHANNEL))
         .operation_binding(mesh_llm_plugin::operation_binding(
@@ -92,12 +98,18 @@ pub(crate) fn manifest(header: &str) -> mesh_llm_plugin::proto::PluginManifest {
             CONTROL_OPERATION,
             CONTROL_DESCRIPTION,
         ))
+        .item(mesh_llm_plugin::operation::<
+            mesh_llm_plugin::peer_evidence::PeerEvidenceVerificationRequest,
+        >(
+            crate::bond::VERIFIER_HANDLER, VERIFIER_DESCRIPTION
+        ))
         .build()
 }
 
 const CONTROL_OPERATION: &str = "control";
 const CONTROL_DESCRIPTION: &str =
-    "Run one local operator command (balance, fund, send, policy, pricing, …).";
+    "Run one local operator command (balance, fund, send, policy, pricing, bonds, …).";
+const VERIFIER_DESCRIPTION: &str = "Verify a provider's Bitcoin bond";
 
 /// Turns the host's handshake settings into the wallet adapter and config.
 type Setup = Box<
@@ -109,6 +121,7 @@ type Setup = Box<
         )> + Send,
 >;
 type EngineSlot = Arc<std::sync::OnceLock<Arc<Engine>>>;
+type VerifierSlot = Arc<std::sync::OnceLock<crate::bond::Config>>;
 
 /// What `run_bound` needs from the operator's settings.
 pub struct BoundSettings {
@@ -167,6 +180,7 @@ fn build_engine(
     let mut engine = Engine::new(service, namespace, config.cap_msat, &config.data_dir)?;
     engine.buying = config.buy_prices;
     engine.buy_peers = config.buy_peers;
+    engine.bonds = Arc::new(crate::bond::Bonds::new(config.bond, &config.data_dir)?);
     Ok(Arc::new(engine))
 }
 
@@ -208,6 +222,7 @@ type Prepared = (
 fn prepare(
     setup: &std::sync::Mutex<Option<Setup>>,
     settings_json: &str,
+    verifier: &VerifierSlot,
 ) -> mesh_llm_plugin::PluginResult<Prepared> {
     let result: Result<Prepared> = (|| {
         let setup = setup
@@ -217,6 +232,8 @@ fn prepare(
             .context("pay-lightning initialized twice")?;
         let (factory, config) = setup(settings_json)?;
         config.validate()?;
+        // Bonds are checked from configuration alone, before state opens.
+        let _ = verifier.set(config.bond.clone());
         Ok((factory, config))
     })();
     result.map_err(|error| {
@@ -249,9 +266,24 @@ async fn start(
         let _ = wallet_context.set(context.owned());
     }
     engine.lifecycle.attach(context.owned());
-    engine.start().await?;
-    observe_receipts(Arc::downgrade(&engine), Some(context.owned()));
-    reconcile_buyer_loop(Arc::downgrade(&engine), Some(context.owned()));
+    // Bonds need no wallet, so a wallet that fails to open below leaves them
+    // running; they read the node's identity from the host themselves.
+    // Attached first, so the first tick already publishes to the host.
+    engine.bonds.attach(context.owned());
+    engine.bonds.run();
+    // Opening the wallet may wait up to 90 s for its plugin, and the host
+    // serves this plugin no request meanwhile; bonds need no wallet, so it
+    // opens in the background and they answer at once.
+    let (receipts, buyer) = (context.owned(), context.owned());
+    tokio::spawn(async move {
+        // A wallet that fails to open here opens on first use, so receipts
+        // and buyer charges are watched all the same.
+        if let Err(error) = engine.start().await {
+            crate::diagnostics::record_error(&error);
+        }
+        observe_receipts(Arc::downgrade(&engine), Some(receipts));
+        reconcile_buyer_loop(Arc::downgrade(&engine), Some(buyer));
+    });
     Ok(())
 }
 
@@ -277,7 +309,8 @@ async fn run_with_setup(
     let prepared = Arc::new(std::sync::Mutex::new(None));
 
     let metadata = payment_metadata(&name, version, manifest);
-    let operations = control_operations(slot.clone());
+    let verifier: VerifierSlot = Default::default();
+    let operations = control_operations(slot.clone(), verifier.clone());
     let messages = slot.clone();
     let dispatcher = ChannelDispatcher::new(
         MAX_DETACHED_CHANNEL_TASKS,
@@ -293,8 +326,9 @@ async fn run_with_setup(
         .on_initialize(move |request, _context| {
             let setup = setup.clone();
             let prepared = initialize.clone();
+            let verifier = verifier.clone();
             Box::pin(async move {
-                let ready = prepare(&setup, &request.settings_json)?;
+                let ready = prepare(&setup, &request.settings_json, &verifier)?;
                 *prepared
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ready);
@@ -774,10 +808,28 @@ fn record_error(error: &anyhow::Error) {
 }
 
 /// The operator surface `mesh-llm wallet …` forwards to: one published
-/// operation taking a `ControlCommand`. Peers never reach it; the host only
-/// dispatches published operations from its local API.
-fn control_operations(slot: EngineSlot) -> mesh_llm_plugin::OperationRouter {
+/// operation taking a `ControlCommand` or a bond `Command`. Peers never reach
+/// it; the host only dispatches published operations from its local API.
+/// Beside it, the host's bond verifier.
+fn control_operations(
+    slot: EngineSlot,
+    verifier: VerifierSlot,
+) -> mesh_llm_plugin::OperationRouter {
     let mut operations = mesh_llm_plugin::OperationRouter::new();
+    operations.add_raw(
+        mesh_llm_plugin::json_schema_operation::<
+            mesh_llm_plugin::peer_evidence::PeerEvidenceVerificationRequest,
+        >(crate::bond::VERIFIER_HANDLER, VERIFIER_DESCRIPTION),
+        move |request, _context| {
+            let verifier = verifier.clone();
+            Box::pin(async move {
+                let input: mesh_llm_plugin::peer_evidence::PeerEvidenceVerificationRequest =
+                    request.arguments()?;
+                let verifier = verifier.get().context("pay-lightning is not initialized")?;
+                mesh_llm_plugin::structured_tool_result(verifier.verify_peer(&input))
+            })
+        },
+    );
     operations.add_raw(
         mesh_llm_plugin::operation_with_schema(
             CONTROL_OPERATION,
@@ -789,35 +841,57 @@ fn control_operations(slot: EngineSlot) -> mesh_llm_plugin::OperationRouter {
             let mut context = context.owned();
             Box::pin(async move {
                 let engine = engine_of(&slot)?;
-                let command: mesh_llm_payments::control::ControlCommand = request.arguments()?;
-                let pricing_model = match &command {
-                    mesh_llm_payments::control::ControlCommand::SetPricing { model, .. } => {
-                        Some(model.clone())
-                    }
-                    _ => None,
-                };
+                let command: serde_json::Value = request.arguments()?;
                 // Durable settlement continues even if the caller goes away.
-                let control_engine = engine.clone();
-                let result =
-                    tokio::spawn(async move { control_engine.service.control(command).await })
-                        .await
-                        .map_err(|error| anyhow::anyhow!(error))
-                        .and_then(|result| result);
-                if result.is_ok()
-                    && let Some(model) = pricing_model
-                {
-                    let priced = engine.service.ledger.pricing()?.contains_key(&model);
-                    let channels: &[(&str, &[u8])] = if priced { &[(CHANNEL, &[])] } else { &[] };
-                    if let Err(error) = context.require_channels_for_model(&model, channels).await {
-                        return Ok(rmcp::model::CallToolResult::structured_error(
-                            serde_json::json!({
-                                "message": format!(
-                                    "pricing updated, but host channel requirement sync failed: {error:#}"
-                                )
-                            }),
-                        ));
+                let result = if crate::bond::Command::is_bond(&command) {
+                    let command = serde_json::from_value(command).map_err(anyhow::Error::from)?;
+                    let bond_engine = engine.clone();
+                    tokio::spawn(async move {
+                        bond_engine
+                            .bonds
+                            .control(command, &bond_engine.service)
+                            .await
+                    })
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error))
+                    .and_then(|result| result)
+                    // Bond errors explain themselves through their causes.
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+                } else {
+                    let command: mesh_llm_payments::control::ControlCommand =
+                        serde_json::from_value(command).map_err(anyhow::Error::from)?;
+                    let pricing_model = match &command {
+                        mesh_llm_payments::control::ControlCommand::SetPricing { model, .. } => {
+                            Some(model.clone())
+                        }
+                        _ => None,
+                    };
+                    let control_engine = engine.clone();
+                    let result =
+                        tokio::spawn(async move { control_engine.service.control(command).await })
+                            .await
+                            .map_err(|error| anyhow::anyhow!(error))
+                            .and_then(|result| result);
+                    if result.is_ok()
+                        && let Some(model) = pricing_model
+                    {
+                        let priced = engine.service.ledger.pricing()?.contains_key(&model);
+                        let channels: &[(&str, &[u8])] =
+                            if priced { &[(CHANNEL, &[])] } else { &[] };
+                        if let Err(error) =
+                            context.require_channels_for_model(&model, channels).await
+                        {
+                            return Ok(rmcp::model::CallToolResult::structured_error(
+                                serde_json::json!({
+                                    "message": format!(
+                                        "pricing updated, but host channel requirement sync failed: {error:#}"
+                                    )
+                                }),
+                            ));
+                        }
                     }
-                }
+                    result
+                };
                 Ok(match result {
                     Ok(value) => rmcp::model::CallToolResult::structured(value),
                     Err(error) => rmcp::model::CallToolResult::structured_error(
@@ -958,15 +1032,20 @@ mod tests {
     #[test]
     fn manifest_requests_only_required_gate_metadata_and_channel() {
         let manifest = manifest("x-plugin-7061792d6c696768746e696e67-pay-terms");
-        // Only the operator control surface is published; peers never reach it.
+        // The operator control surface and the host's bond verifier are
+        // published; peers reach neither.
         assert_eq!(
             manifest
                 .operations
                 .iter()
                 .map(|operation| operation.name.as_str())
                 .collect::<Vec<_>>(),
-            vec![CONTROL_OPERATION]
+            vec![CONTROL_OPERATION, crate::bond::VERIFIER_HANDLER]
         );
+        let verifier = mesh_llm_plugin::peer_evidence::validate_manifest(&manifest)
+            .unwrap()
+            .unwrap();
+        assert_eq!(verifier.namespace, crate::bond::NAMESPACE);
         // The ceiling settings only display the default: the stored policy is
         // the one source, so no setting can be ignored after a restart.
         let settings = &manifest.config_schema.as_ref().unwrap().settings;
@@ -984,6 +1063,8 @@ mod tests {
         }
         let hook = manifest.openai_exchange_hook.unwrap();
         assert!(hook.required && hook.admission && hook.metadata);
+        // The node key binds this node's bond.
+        assert!(hook.read_identity_bundle);
         // The buyer's refusal terms travel in this one granted header.
         assert_eq!(
             hook.headers,

@@ -14,7 +14,9 @@ Both buyer and seller need `pay-lightning` and a compatible wallet plugin.
 ## Install
 
 Requires mesh-llm with plugin payment support (`b63cea23c` or later;
-v0.78.0 and earlier are not supported).
+v0.78.0 and earlier are not supported). Bitcoin bonds also need peer evidence
+support (`a58a48af7` or later); an older host neither checks nor carries them.
+See [Bitcoin bonds](crates/mesh-llm-pay-lightning/README.md#bitcoin-bonds).
 
 Install `pay-lightning` with **one** wallet provider:
 
@@ -79,6 +81,8 @@ mesh-llm plugins call pay-lightning control --input '{"command":"transactions","
 Other commands include `fund`, `send`, `pending`, `policy`, `pricing`,
 `set_pricing`, `min_payment`, `admission_deposit`, `blocked` and `unblock`.
 See [ControlCommand](crates/mesh-llm-payments-types/src/control.rs) for inputs.
+A seller's Bitcoin bond commands, `bond_status`, `bond_lock` and `bond_exit`,
+are described in [Bitcoin bonds](crates/mesh-llm-pay-lightning/README.md#bitcoin-bonds).
 
 State is stored under `~/.mesh-llm/payments/` by default, including configuration,
 the ledger, wallet identity and wallet-provider data. Do not replace funded

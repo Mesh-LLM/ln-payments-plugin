@@ -13,8 +13,8 @@ anyhow = "1"
 prost = "0.14"
 rusqlite = { version = "0.40", features = ["bundled"] }
 async-trait = "0.1"
-mesh-llm-events = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "8d03dea45" }
-mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "8d03dea45" }
+mesh-llm-events = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "5cbd8ac09d944afe5f6098444c6c4d17e1aac293" }
+mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "5cbd8ac09d944afe5f6098444c6c4d17e1aac293" }
 mesh-llm-payments = { path = "../mesh-llm-payments" }
 mesh-llm-payments-types = { path = "../mesh-llm-payments-types" }
 mesh-llm-wallet = { path = "../mesh-llm-wallet" }
@@ -25,11 +25,13 @@ hex = "0.4"
 rmcp = { version = "3", features = ["server"] }
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 tempfile = "3"
 
 [features]
-offline-mock = ["dep:bitcoin", "dep:lightning-invoice", "mesh-llm-wallet/plugin-server"]
+offline-mock = ["dep:lightning-invoice", "mesh-llm-wallet/plugin-server"]
 
 [[bin]]
 name = "pay-lightning-mock"
@@ -38,8 +40,7 @@ required-features = ["offline-mock"]
 
 [dependencies.bitcoin]
 version = "0.32"
-features = ["secp-recovery"]
-optional = true
+features = ["secp-recovery", "serde", "rand-std"]
 
 [dependencies.lightning-invoice]
 version = "0.35.0-rc1"
@@ -47,8 +48,9 @@ features = ["std"]
 optional = true
 
 [dev-dependencies]
-bitcoin = { version = "0.32", features = ["secp-recovery"] }
+# Bitcoin Core's script check; 0.106 is the first to check Taproot.
+bitcoinconsensus = "0.106"
 lightning-invoice = { version = "0.35.0-rc1", features = ["std"] }
-mesh-llm-plugin-manager = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "8d03dea45" }
+mesh-llm-plugin-manager = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "5cbd8ac09d944afe5f6098444c6c4d17e1aac293" }
 flate2 = "1"
 tar = "0.4"
