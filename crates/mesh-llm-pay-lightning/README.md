@@ -48,7 +48,7 @@ provider = "lexe-wallet"
 profile = "default"
 setup_operation = "wallet_open"
 setup_input_json = '{"directory":"/absolute/existing/wallet-state"}'
-operations = ["wallet_balance", "wallet_transactions", "wallet_create_invoice", "wallet_pay", "wallet_lookup", "wallet_wait_for_payment", "wallet_wait_for_arrival"]
+operations = ["wallet_balance", "wallet_transactions", "wallet_create_invoice", "wallet_pay", "wallet_lookup", "wallet_wait_for_payment", "wallet_wait_for_arrival", "wallet_onchain_address", "wallet_pay_onchain"]
 ```
 
 A named binding exclusively selects one provider and fixes the open payload; the

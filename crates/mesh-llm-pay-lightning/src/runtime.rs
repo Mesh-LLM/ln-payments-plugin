@@ -78,6 +78,8 @@ pub(crate) fn manifest(header: &str) -> mesh_llm_plugin::proto::PluginManifest {
                 "wallet_lookup",
                 "wallet_wait_for_payment",
                 "wallet_wait_for_arrival",
+                "wallet_onchain_address",
+                "wallet_pay_onchain",
             ],
             true,
         ))

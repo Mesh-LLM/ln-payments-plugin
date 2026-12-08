@@ -142,15 +142,21 @@ struct BoundWallet {
     transport: Arc<dyn BindingTransport>,
     binding: String,
     directory: PathBuf,
-    /// Handle for the provider process the last setup bound to.
-    handle: std::sync::Mutex<String>,
-    /// Capabilities reported by the bound wallet's most recent `wallet_open`.
-    features: std::sync::Mutex<WalletFeatures>,
+    state: std::sync::Mutex<BoundState>,
     /// Serializes setups. After a provider restart every in-flight call is
     /// refused at once; only one of them should run the setup and pin check.
     open_lock: tokio::sync::Mutex<()>,
     uncertain_retry_base: std::time::Duration,
     uncertain_deadline_threshold: std::time::Duration,
+}
+/// What the last setup bound to, under one lock so a reader never mixes the
+/// handle of one setup with the features of another.
+#[derive(Clone)]
+struct BoundState {
+    /// Handle for the provider process the setup bound to.
+    handle: String,
+    /// Capabilities that process reported in its `wallet_open`.
+    features: WalletFeatures,
 }
 #[derive(Debug)]
 struct NotDispatched(String);
@@ -193,17 +199,17 @@ impl BoundWallet {
             transport,
             binding: binding.to_owned(),
             directory: directory.to_owned(),
-            handle: std::sync::Mutex::new(handle),
-            features: std::sync::Mutex::new(features),
+            state: std::sync::Mutex::new(BoundState { handle, features }),
             open_lock: tokio::sync::Mutex::new(()),
             uncertain_retry_base: UNCERTAIN_RETRY_BASE,
             uncertain_deadline_threshold: HOST_DEADLINE_RESET_THRESHOLD,
         })
     }
     fn current_handle(&self) -> String {
-        self.handle
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .handle
             .clone()
     }
     /// Set up the restarted provider again and re-verify the pinned identity,
@@ -216,13 +222,9 @@ impl BoundWallet {
         let (handle, features) =
             open_handle(&*self.transport, &self.binding, &self.directory, false).await?;
         *self
-            .handle
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = handle;
-        *self
-            .features
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = features;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = BoundState { handle, features };
         Ok(())
     }
     async fn call<T: Serialize, R: DeserializeOwned>(
@@ -234,7 +236,18 @@ impl BoundWallet {
         let mut reopened = false;
         let mut uncertain_retries = 0u32;
         loop {
-            let handle = self.current_handle();
+            let BoundState { handle, features } = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            // A provider without on-chain support may not serve these at all,
+            // and its unknown-operation error would read as uncertain.
+            if !features.onchain && matches!(operation, ops::ONCHAIN_ADDRESS | ops::PAY_ONCHAIN) {
+                return Err(
+                    NotDispatched("the wallet does not support on-chain payments".into()).into(),
+                );
+            }
             let call_started = tokio::time::Instant::now();
             let response = self
                 .transport
@@ -334,15 +347,7 @@ impl WalletProvider for BoundWallet {
             },
         )
         .await
-        .map_err(|error| {
-            if let Some(structured) = error.downcast_ref::<WalletCallError>() {
-                structured.0.clone().into_pay_error()
-            } else if error.is::<NotDispatched>() {
-                PayError::NotSubmitted(error)
-            } else {
-                PayError::Uncertain(error)
-            }
-        })
+        .map_err(pay_error)
     }
     async fn lookup(&self, payment_hash: &str) -> Result<Option<Transaction>> {
         let reply: LookupResponse = self
@@ -374,10 +379,44 @@ impl WalletProvider for BoundWallet {
         .await
     }
     fn features(&self) -> WalletFeatures {
-        self.features
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .features
             .clone()
+    }
+    async fn onchain_address(&self) -> Result<String> {
+        let reply: OnchainAddressResponse = self.call(ops::ONCHAIN_ADDRESS, &Empty {}).await?;
+        Ok(reply.address)
+    }
+    async fn pay_onchain(
+        &self,
+        payment_id: &str,
+        address: &str,
+        amount_sat: u64,
+    ) -> Result<OnchainPayment, PayError> {
+        self.call(
+            ops::PAY_ONCHAIN,
+            &PayOnchainRequest {
+                payment_id: payment_id.into(),
+                address: address.into(),
+                amount_sat,
+            },
+        )
+        .await
+        .map_err(pay_error)
+    }
+}
+
+/// Keeps a structured wallet error's "did money possibly move?" answer; a
+/// call the host refused before dispatch submitted nothing.
+fn pay_error(error: anyhow::Error) -> PayError {
+    if let Some(structured) = error.downcast_ref::<WalletCallError>() {
+        structured.0.clone().into_pay_error()
+    } else if error.is::<NotDispatched>() {
+        PayError::NotSubmitted(error)
+    } else {
+        PayError::Uncertain(error)
     }
 }
 
@@ -525,6 +564,7 @@ mod tests {
                 ops::PAY | ops::WAIT_FOR_PAYMENT | ops::WAIT_FOR_ARRIVAL => {
                     serde_json::to_value(Self::transaction()).unwrap()
                 }
+                ops::PAY_ONCHAIN => json!({}),
                 other => panic!("unexpected operation {other}"),
             };
             Ok(BoundOperationResponse::Responded {
@@ -542,6 +582,44 @@ mod tests {
             .await
             .unwrap();
         (wallet, directory)
+    }
+
+    #[tokio::test]
+    async fn on_chain_calls_reach_only_a_provider_that_reported_support() {
+        let host = Arc::new(FakeHost::default());
+        let (wallet, _directory) = opened(&host).await;
+        assert!(!wallet.features().onchain);
+        assert!(wallet.onchain_address().await.is_err());
+        let refused = wallet
+            .pay_onchain(&"00".repeat(32), "bc1qexample", 1000)
+            .await;
+        assert!(matches!(refused, Err(PayError::NotSubmitted(_))));
+        assert!(host.dispatched().is_empty(), "nothing reached the provider");
+
+        // The provider restarts with on-chain support, which the next setup
+        // picks up.
+        *host.features_override.lock().unwrap() = Some(WalletFeatures {
+            onchain: true,
+            ..WalletFeatures::default()
+        });
+        host.restart_provider();
+        wallet.balance().await.unwrap();
+        assert!(wallet.features().onchain);
+        wallet
+            .pay_onchain(&"00".repeat(32), "bc1qexample", 1000)
+            .await
+            .unwrap();
+        assert_eq!(host.dispatched(), vec![ops::BALANCE, ops::PAY_ONCHAIN]);
+
+        // It restarts without support while a send is underway: the setup the
+        // refused send runs stops the retry from reaching it.
+        *host.features_override.lock().unwrap() = None;
+        host.restart_provider();
+        let refused = wallet
+            .pay_onchain(&"00".repeat(32), "bc1qexample", 1000)
+            .await;
+        assert!(matches!(refused, Err(PayError::NotSubmitted(_))));
+        assert_eq!(host.dispatched(), vec![ops::BALANCE, ops::PAY_ONCHAIN]);
     }
 
     #[tokio::test]
@@ -672,6 +750,7 @@ mod tests {
         let host = Arc::new(FakeHost::default());
         *host.features_override.lock().unwrap() = Some(WalletFeatures {
             amountless_invoices: false,
+            onchain: false,
         });
         let (wallet, _directory) = opened(&host).await;
         assert!(!wallet.features().amountless_invoices);

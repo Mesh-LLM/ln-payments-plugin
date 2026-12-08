@@ -9,5 +9,10 @@ be side-effect free. `provider::WalletProvider` supplies authoritative payment
 facts and preserves uncertainty after submission. Receiver arrival uses
 `Transaction.claiming`, never display-only status text.
 
+Wallets that report `WalletFeatures::onchain` also serve
+`wallet_onchain_address` and `wallet_pay_onchain`. A repeated payment ID
+returns the existing on-chain payment, and only `NotSubmitted` means nothing
+was broadcast.
+
 The optional legacy `plugin-server` feature retains the wallet.v1 contract for
 existing consumers; the Lightning runtime uses an in-process factory instead.
