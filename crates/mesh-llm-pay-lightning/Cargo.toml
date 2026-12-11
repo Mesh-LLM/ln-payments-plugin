@@ -52,3 +52,4 @@ lightning-invoice = { version = "0.35.0-rc1", features = ["std"] }
 mesh-llm-plugin-manager = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "8d03dea45" }
 flate2 = "1"
 tar = "0.4"
+tokio = { version = "1", features = ["test-util"] }

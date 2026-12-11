@@ -3036,7 +3036,7 @@ async fn concurrent_ready_tickets_for_same_model_are_queued_without_overwrite() 
     assert_eq!(empty.status, Some(402));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn automatic_buyer_allows_unpriced_models_and_free_peers_without_plugin() {
     let mut f = Fixture::new();
     f.buyer.buy_peers.clear();
@@ -3057,7 +3057,7 @@ async fn automatic_buyer_allows_unpriced_models_and_free_peers_without_plugin() 
     for reply in replies {
         f.buyer.channel("seller", reply).await.unwrap();
     }
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let decision = f
         .buyer
         .buyer_wait(
@@ -3069,7 +3069,7 @@ async fn automatic_buyer_allows_unpriced_models_and_free_peers_without_plugin() 
         .await
         .unwrap();
     assert_eq!(decision.decision, Decision::Abstain);
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 
     // 2. Peer WITHOUT pay-lightning never replies on pay.ln.v1: after the short
     //    probe window, buyer_wait abstains and caches it as free.
@@ -3077,7 +3077,7 @@ async fn automatic_buyer_allows_unpriced_models_and_free_peers_without_plugin() 
         .peer_up_for("free-peer", Some("free-model"))
         .await
         .unwrap();
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let decision = f
         .buyer
         .buyer_wait(
@@ -3091,7 +3091,7 @@ async fn automatic_buyer_allows_unpriced_models_and_free_peers_without_plugin() 
     assert_eq!(decision.decision, Decision::Abstain);
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
     // Cached free peer abstains immediately on follow-up requests.
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let second = f
         .buyer
         .buyer_wait(
@@ -3103,7 +3103,7 @@ async fn automatic_buyer_allows_unpriced_models_and_free_peers_without_plugin() 
         .await
         .unwrap();
     assert_eq!(second.decision, Decision::Abstain);
-    assert!(started.elapsed() < std::time::Duration::from_millis(20));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 }
 
 #[tokio::test]
@@ -3387,7 +3387,7 @@ async fn blocked_peer_quote_does_not_stall_honest_buyer_and_deposit_failed_is_ra
     assert!(rejected, "DepositFailed flood must be rate-limited");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn duplicate_inflight_paid_and_recover_floods_do_not_multiply_wallet_calls() {
     let f = Fixture::new();
     let admission = f
@@ -3409,7 +3409,7 @@ async fn duplicate_inflight_paid_and_recover_floods_do_not_multiply_wallet_calls
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     // A duplicate `Paid` for the same id while the first is in flight returns
     // immediately without spawning another wallet wait.
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let dup = f
         .seller
         .channel(
@@ -3421,7 +3421,7 @@ async fn duplicate_inflight_paid_and_recover_floods_do_not_multiply_wallet_calls
         .await
         .unwrap();
     assert!(dup.is_empty());
-    assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
     first_paid.abort();
 
     // Repeated `Recover` within cooldown skips wallet lookup on subsequent calls.
@@ -3440,17 +3440,17 @@ async fn duplicate_inflight_paid_and_recover_floods_do_not_multiply_wallet_calls
     // Now mark the hash slow again: a rapid second `Recover` must hit the
     // cached ledger path instead of touching the slow wallet lookup.
     *f.network.slow_lookup.lock().unwrap() = Some(hash);
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let second = f
         .seller
         .channel("buyer", Message::Recover { id: terms.id })
         .await
         .unwrap();
     assert!(second.is_empty());
-    assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn gate_wait_bounds_parked_waiters_and_rejects_blocked_peer_without_ticket() {
     let f = Fixture::new();
     f.seller
@@ -3478,7 +3478,7 @@ async fn gate_wait_bounds_parked_waiters_and_rejects_blocked_peer_without_ticket
     }
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     // The next ticketless request beyond the tighter cap returns 402 immediately.
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let overflow = f
         .seller
         .gate_wait(
@@ -3488,14 +3488,14 @@ async fn gate_wait_bounds_parked_waiters_and_rejects_blocked_peer_without_ticket
         .await
         .unwrap();
     assert_eq!(overflow.status, Some(402));
-    assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
     for task in parked {
         task.abort();
     }
 
     // Disconnecting clears `known` so further unpaid requests don't park either.
     f.seller.peer_down("flooder");
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let after_down = f
         .seller
         .gate_wait(
@@ -3505,7 +3505,7 @@ async fn gate_wait_bounds_parked_waiters_and_rejects_blocked_peer_without_ticket
         .await
         .unwrap();
     assert_eq!(after_down.status, Some(402));
-    assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 }
 
 #[tokio::test]
@@ -3618,7 +3618,7 @@ async fn inflight_exchange_is_released_even_when_terminal_errors() {
     assert_eq!(f.seller.inflight_exchange_count("buyer"), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn paid_for_discarded_ticket_does_not_wait_and_paid_refresh_is_paced() {
     let f = Fixture::new();
     let admission = f
@@ -3646,14 +3646,14 @@ async fn paid_for_discarded_ticket_does_not_wait_and_paid_refresh_is_paced() {
     // Even if lookup would hang forever, Paid for a discarded ticket returns
     // immediately instead of parking a worker for 60 s.
     *f.network.slow_lookup.lock().unwrap() = Some(inv.payment_hash);
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let replies = f
         .seller
         .channel("buyer", Message::Paid { id: terms.id })
         .await
         .unwrap();
     assert!(replies.is_empty());
-    assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 }
 
 #[tokio::test]
