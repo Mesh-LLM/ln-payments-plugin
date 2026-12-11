@@ -694,11 +694,14 @@ inference, but does not cancel settlement for already-admitted requests. Manual
 per-inference approval is not supported. Provider/model approvals and price
 browsing are separate future features.
 
-Requests may still include `mesh_payment` to **restrict** the profile for that
-request (for example `{"mode":"free_only"}`). This is not an opt-in or a stored
-setting: requests cannot enable paid use under free-only policy or expand the
-budget. The field is stripped before backend or remote forwarding. Existing
-remote-ingress restrictions remain authoritative.
+The `payments.v1` contract (`RoutingBudgetRequest.request_intent`) retains a
+per-request `mesh_payment` restriction shape (for example
+`{"mode":"free_only"}`), but `pay-lightning`'s `payment_gate` hook does not
+read request bodies or apply `mesh_payment`. Under an `automatic` spending
+policy, including `mesh_payment` such as `{"mode":"free_only"}` on a request
+has no effect and does not prevent a charge. Requests cannot enable paid use
+under a `free_only` policy or expand the budget, and existing remote-ingress
+restrictions remain authoritative.
 
 Routing prefers local inference, eligible paid peers, then free peers. Paid peers
 are ranked by maximum output cost for the exact model, input rate breaking ties.
