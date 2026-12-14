@@ -495,11 +495,9 @@ async fn buyer_dispatch(
     })
     .await
     .context("seller handshake deadline exceeded")??;
-    let exchange = event["exchange_id"].as_str();
-    let attempt = event["attempt"].as_u64();
     let remaining = until.saturating_duration_since(tokio::time::Instant::now());
     engine
-        .buyer_wait_attempt(peer, model, exchange, attempt, remaining)
+        .buyer_wait_for_event(peer, model, event, remaining)
         .await
 }
 

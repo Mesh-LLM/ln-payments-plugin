@@ -175,9 +175,31 @@ prefix, at most 4 MiB, `deny_unknown_fields`: `request`, `admission`,
 `error`. Frames of the retired protocols do not parse. The seller reads the
 first frame within 10 seconds and the payer's `Accepted` within 60; the payer
 reads the admission within 300 seconds. The backend may go 300 seconds without
-producing a byte before the request is abandoned. Usage evidence is collected
-from at most 2 MiB of response; beyond that the meter invalidates and the
-request is abandoned.
+producing a byte before the request is abandoned. Usage evidence is collected from at most 2 MiB of response; beyond that the
+meter invalidates and the request is abandoned.
+
+### Receipt-audit gating of final payment
+
+When the host's `backend_selected` event carries `receipt_audit: "pending"`, the
+buyer durably records an audit gate for the claimed admission together with the
+exchange ID, authenticated `target_peer_id`, and host-minted
+`receipt_audit_attempt_id`.
+
+If the seller's `Settlement` arrives before the buyer's `exchange_finished`
+verdict, the buyer parks the bill without paying or blocking the channel lane.
+At `exchange_finished`, the buyer matches the event on exchange ID,
+`target_peer_id`, and `receipt_audit_attempt_id`:
+
+- `passed` or `not_drawn` (before settlement expiry) authorizes and pays the
+  final usage invoice.
+- `not_audited`, `unverified`, `failed`, an absent or unknown status, a
+  mismatched peer or attempt ID, a restart while pending, or a verdict arriving
+  after settlement expiry withholds the final payment permanently and closes the
+  buyer's request locally. The unpaid final remains a debt at the seller, where
+  the existing three-strike rule blocks further admission.
+
+Turns without `receipt_audit: "pending"` are unaffected, and reclaiming an
+unsent ticket after a route cutoff clears its pending audit gate.
 
 ## Wallet and persistence
 

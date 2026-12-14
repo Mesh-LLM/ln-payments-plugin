@@ -23,7 +23,7 @@ pub fn manifest_json(name: &str) -> anyhow::Result<String> {
 mod config;
 use anyhow::{Context, Result, bail, ensure};
 pub use config::Config;
-use mesh_llm_payments::service::PaymentService;
+use mesh_llm_payments::{ledger::AuditGate, service::PaymentService};
 use mesh_llm_payments_types::{
     contract::*, intent::PaymentIntent, metered_wire::AdmissionTerms, pricing::Pricing,
     terms::RequestTerms,
@@ -85,8 +85,22 @@ impl<V> Recent<V> {
         self.order.push_back(key.into());
         self.map.get_mut(key).expect("just touched")
     }
+    fn set(&mut self, key: &str, value: V) {
+        if let Some(at) = self.order.iter().position(|k| k == key) {
+            self.order.remove(at);
+        } else if self.map.len() >= self.cap
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.map.insert(key.into(), value);
+        self.order.push_back(key.into());
+    }
     fn get(&self, key: &str) -> Option<&V> {
         self.map.get(key)
+    }
+    fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        self.map.get_mut(key)
     }
     fn contains(&self, key: &str) -> bool {
         self.map.contains_key(key)
@@ -304,6 +318,67 @@ struct DispatchedBuyerTicket {
     id: String,
 }
 
+/// Host CommitLLM receipt-audit verdict carried on buyer `exchange_finished`.
+/// Absent or unknown statuses fail closed as `Unverified`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiptAuditVerdict {
+    Passed,
+    NotDrawn,
+    NotAudited,
+    Unverified,
+    Failed,
+}
+
+impl ReceiptAuditVerdict {
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("passed") => Self::Passed,
+            Some("not_drawn") => Self::NotDrawn,
+            Some("not_audited") => Self::NotAudited,
+            Some("failed") => Self::Failed,
+            _ => Self::Unverified,
+        }
+    }
+
+    fn allows_payment(self) -> bool {
+        matches!(self, Self::Passed | Self::NotDrawn)
+    }
+
+    fn withhold_reason(self) -> &'static str {
+        match self {
+            Self::NotAudited => "verdict_not_audited",
+            Self::Unverified => "verdict_unverified",
+            Self::Failed => "verdict_failed",
+            Self::Passed | Self::NotDrawn => "audit_gate_rejected",
+        }
+    }
+}
+
+/// Pending receipt-audit gate recorded at `backend_selected` when the host
+/// reports `receipt_audit: "pending"`.
+struct PendingAuditGate {
+    peer: String,
+    /// Host-minted `receipt_audit_attempt_id`. `None` when omitted despite
+    /// `receipt_audit: "pending"`, which fails closed.
+    attempt_id: Option<String>,
+    /// Seller's `FinalBill` parked if settlement arrived before the audit
+    /// verdict on `exchange_finished`.
+    deferred_bill: Option<FinalBill>,
+    created_at: tokio::time::Instant,
+}
+
+enum AuditGateEntry {
+    Pending(Box<PendingAuditGate>),
+    Allowed,
+    Withheld,
+}
+
+fn bill_invoice_expired(bill: &FinalBill) -> bool {
+    bill.invoice
+        .as_ref()
+        .is_some_and(|invoice| invoice.expires_at_ms <= mesh_llm_wallet::now_ms())
+}
+
 struct BuyerDispatchState {
     /// Buyer exchanges whose `exchange_finished` has already arrived, so any
     /// lingering `buyer_wait` exits immediately without spending a ticket.
@@ -312,6 +387,10 @@ struct BuyerDispatchState {
     /// subsequent `exchange_finished` proving the route was never sent can
     /// reclaim them.
     dispatched: Recent<Vec<DispatchedBuyerTicket>>,
+    /// Audit-gated buyer admissions keyed by admission ID.
+    audit_by_ticket: Recent<AuditGateEntry>,
+    /// Buyer `exchange_id` -> audit-gated admission IDs claimed for that exchange.
+    audit_by_exchange: Recent<Vec<String>>,
 }
 
 impl BuyerDispatchState {
@@ -319,9 +398,22 @@ impl BuyerDispatchState {
         Self {
             finished: Recent::new(cap),
             dispatched: Recent::new(cap),
+            audit_by_ticket: Recent::new(AUDIT_GATE_CAP),
+            audit_by_exchange: Recent::new(AUDIT_GATE_CAP),
         }
     }
 }
+
+/// Bounded capacity for in-memory receipt-audit gates (4x the host's
+/// `MAX_DEFERRED_AUDIT_TERMINALS = 256`). Evicted pending gates still fail
+/// closed because `metered-audit/{id}` remains `pending` in SQLite.
+const AUDIT_GATE_CAP: usize = 1024;
+/// Maximum lifetime for a pending receipt-audit gate before settlement state
+/// expires and withholds payment; matches `FINAL_INVOICE_EXPIRY_SECS` (1 hour),
+/// well above the host's ~11-minute deferred-audit window.
+const AUDIT_GATE_TTL: std::time::Duration = std::time::Duration::from_secs(
+    mesh_llm_payments_types::lifetimes::FINAL_INVOICE_EXPIRY_SECS as u64,
+);
 
 /// Base backoff between periodic `Recover` probes for one dispatched admission.
 const PERIODIC_RECOVER_BASE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -387,6 +479,7 @@ pub struct Engine {
     free_peers: std::sync::Mutex<Recent<()>>,
     free_peer_probe: std::time::Duration,
     unpriced_ttl: std::time::Duration,
+    audit_gate_ttl: std::time::Duration,
     buyer_ready: std::sync::Mutex<BTreeSet<(String, String)>>,
     /// The ready admissions each `buyer_ready` entry stands for, in arrival order.
     ready_ids: std::sync::Mutex<BTreeMap<(String, String), VecDeque<String>>>,
@@ -443,6 +536,7 @@ impl Engine {
             free_peers: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             free_peer_probe: FREE_PEER_PROBE,
             unpriced_ttl: UNPRICED_TTL,
+            audit_gate_ttl: AUDIT_GATE_TTL,
             buyer_ready: Default::default(),
             ready_ids: Default::default(),
             buyer_dispatch: std::sync::Mutex::new(BuyerDispatchState::new(WANTED_PEERS)),
@@ -638,6 +732,10 @@ impl Engine {
                     })
                     .await?;
                 self.service.finish_metered(&id).await?;
+                self.buyer_dispatch
+                    .lock_unpoisoned()
+                    .audit_by_ticket
+                    .remove(&id);
                 self.release_buyer_admission(peer, &terms.model, &id);
                 self.lifecycle.payer_abandoned(&id);
                 Ok(self.scoped_quote(peer))
@@ -808,29 +906,39 @@ impl Engine {
         }
         Ok(vec![])
     }
-    /// Buyer: check the seller's bill, pay any final and close the request.
-    async fn receive_settlement(
+    /// Buyer: close a buyer admission whose final usage payment was withheld
+    /// by the receipt-audit gate. Records a diagnostic error line (using the
+    /// public peer and exchange ID, never the private bearer recovery ID) when
+    /// `reason` is supplied.
+    async fn finish_withheld_audit(
         &self,
+        id: &str,
         peer: &str,
-        id: String,
-        bill: FinalBill,
-    ) -> Result<Vec<Message>> {
-        let terms = self
-            .service
-            .ledger
-            .request_terms(&id)?
-            .context("unknown buyer admission")?;
-        ensure!(terms.peer == peer, "settlement from wrong seller");
-        ensure!(
-            self.service.ledger.is_metered_dispatched(&id)?,
-            "settlement for undispatched admission"
-        );
+        exchange: Option<&str>,
+        reason: Option<&str>,
+    ) {
+        if let Some(reason) = reason {
+            crate::diagnostics::record_error(&anyhow::anyhow!(
+                "receipt audit withheld final payment: peer={peer} exchange={} reason={reason}",
+                exchange.unwrap_or("-")
+            ));
+        }
+        self.lifecycle.payer_abandoned(id);
+        self.buyer_recover_backoff.lock_unpoisoned().remove(id);
+        // Close the buyer request once any deposit charge is terminal so
+        // recovery stops polling `Recover`. If the deposit is still uncertain,
+        // the durable `Withheld` marker keeps `receive_settlement` and recovery
+        // from paying until the deposit settles and a later tick closes it.
+        let _ = self.service.finish_metered(id).await;
+    }
+
+    async fn settle_buyer_bill(&self, id: String, bill: FinalBill) -> Result<Option<Message>> {
         if !self
             .settlement_inflight
             .lock_unpoisoned()
             .insert(id.clone())
         {
-            return Ok(vec![]);
+            return Ok(None);
         }
         let _inflight = PaidInflightGuard {
             set: &self.settlement_inflight,
@@ -856,7 +964,91 @@ impl Engine {
         );
         self.service.finish_metered(&id).await?;
         self.buyer_recover_backoff.lock_unpoisoned().remove(&id);
-        Ok(vec![Message::Paid { id }])
+        Ok(Some(Message::Paid { id }))
+    }
+
+    async fn receive_settlement(
+        &self,
+        peer: &str,
+        id: String,
+        bill: FinalBill,
+    ) -> Result<Vec<Message>> {
+        let terms = self
+            .service
+            .ledger
+            .request_terms(&id)?
+            .context("unknown buyer admission")?;
+        ensure!(terms.peer == peer, "settlement from wrong seller");
+        ensure!(
+            self.service.ledger.is_metered_dispatched(&id)?,
+            "settlement for undispatched admission"
+        );
+        match self.service.ledger.metered_audit_gate(&id)? {
+            None | Some(AuditGate::Allowed) => {}
+            Some(AuditGate::Withheld) => {
+                self.finish_withheld_audit(&id, peer, None, None).await;
+                return Ok(vec![]);
+            }
+            Some(AuditGate::Pending) => {
+                enum PendingAction {
+                    Parked,
+                    PayNow(FinalBill),
+                    Withhold(&'static str),
+                }
+                let action = {
+                    let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
+                    match dispatch.audit_by_ticket.get_mut(&id) {
+                        Some(AuditGateEntry::Pending(pending)) => {
+                            if pending.created_at.elapsed() >= self.audit_gate_ttl {
+                                dispatch.audit_by_ticket.set(&id, AuditGateEntry::Withheld);
+                                PendingAction::Withhold("audit_gate_expired")
+                            } else if bill_invoice_expired(&bill) {
+                                dispatch.audit_by_ticket.set(&id, AuditGateEntry::Withheld);
+                                PendingAction::Withhold("invoice_expired")
+                            } else {
+                                if pending.deferred_bill.is_none() {
+                                    pending.deferred_bill = Some(bill);
+                                }
+                                PendingAction::Parked
+                            }
+                        }
+                        Some(AuditGateEntry::Allowed) => PendingAction::PayNow(bill),
+                        Some(AuditGateEntry::Withheld) => {
+                            PendingAction::Withhold("already_withheld")
+                        }
+                        None => {
+                            // Missing in-memory pending state (e.g. plugin
+                            // restart or cap eviction): fail closed.
+                            PendingAction::Withhold("restart_or_evicted")
+                        }
+                    }
+                };
+                match action {
+                    PendingAction::Parked => return Ok(vec![]),
+                    PendingAction::Withhold(reason) => {
+                        let _ = self
+                            .service
+                            .ledger
+                            .resolve_metered_audit_gate(&id, AuditGate::Withheld)?;
+                        self.finish_withheld_audit(&id, peer, None, Some(reason))
+                            .await;
+                        return Ok(vec![]);
+                    }
+                    PendingAction::PayNow(bill) => {
+                        return Ok(self
+                            .settle_buyer_bill(id, bill)
+                            .await?
+                            .into_iter()
+                            .collect());
+                    }
+                }
+            }
+        }
+        Ok(self
+            .settle_buyer_bill(id, bill)
+            .await?
+            .into_iter()
+            .collect())
     }
     /// Reserve the one unconsumed admission slot for `(peer, model)`. Replays
     /// of the same admission `id` are allowed; a different `id` is rejected
@@ -1213,6 +1405,45 @@ impl Engine {
             if !self.service.ledger.is_metered_dispatched(&terms.id)? {
                 continue;
             }
+            match self.service.ledger.metered_audit_gate(&terms.id)? {
+                Some(AuditGate::Withheld) => {
+                    let _ = self.service.finish_metered(&terms.id).await;
+                    continue;
+                }
+                Some(AuditGate::Pending) => {
+                    let in_memory = {
+                        let dispatch = self.buyer_dispatch.lock_unpoisoned();
+                        match dispatch.audit_by_ticket.get(&terms.id) {
+                            Some(AuditGateEntry::Pending(pending)) => {
+                                Some(pending.deferred_bill.is_some())
+                            }
+                            Some(AuditGateEntry::Allowed) => Some(false),
+                            Some(AuditGateEntry::Withheld) | None => None,
+                        }
+                    };
+                    match in_memory {
+                        // Verdict is permanently unreachable after restart or
+                        // cap eviction: fail closed now without spamming Recover.
+                        None => {
+                            let _ = self
+                                .service
+                                .ledger
+                                .resolve_metered_audit_gate(&terms.id, AuditGate::Withheld)?;
+                            self.finish_withheld_audit(
+                                &terms.id,
+                                &terms.peer,
+                                None,
+                                Some("restart_or_evicted"),
+                            )
+                            .await;
+                            continue;
+                        }
+                        Some(true) => continue,
+                        Some(false) => {}
+                    }
+                }
+                None | Some(AuditGate::Allowed) => {}
+            }
             if self
                 .settlement_inflight
                 .lock_unpoisoned()
@@ -1270,6 +1501,35 @@ impl Engine {
             // seller never admits stays approved, and asking for its model on
             // every restart would pay a fresh deposit for it each time.
             if terms.peer == peer {
+                match self.service.ledger.metered_audit_gate(&terms.id)? {
+                    Some(AuditGate::Withheld) => {
+                        let _ = self.service.finish_metered(&terms.id).await;
+                        continue;
+                    }
+                    Some(AuditGate::Pending)
+                        if matches!(
+                            self.buyer_dispatch
+                                .lock_unpoisoned()
+                                .audit_by_ticket
+                                .get(&terms.id),
+                            None | Some(AuditGateEntry::Withheld)
+                        ) =>
+                    {
+                        let _ = self
+                            .service
+                            .ledger
+                            .resolve_metered_audit_gate(&terms.id, AuditGate::Withheld)?;
+                        self.finish_withheld_audit(
+                            &terms.id,
+                            peer,
+                            None,
+                            Some("restart_or_evicted"),
+                        )
+                        .await;
+                        continue;
+                    }
+                    _ => {}
+                }
                 messages.push(Message::Recover { id: terms.id });
             }
         }
@@ -1817,6 +2077,39 @@ impl Engine {
         attempt: Option<u64>,
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
+        self.buyer_wait_inner(peer, model, exchange, attempt, None, deadline)
+            .await
+    }
+    /// [`Self::buyer_wait`] driven directly by a `backend_selected` host event,
+    /// preserving routing `attempt` and any `receipt_audit: "pending"` gate
+    /// requirement.
+    pub async fn buyer_wait_for_event(
+        &self,
+        peer: &str,
+        model: &str,
+        event: &Value,
+        deadline: std::time::Duration,
+    ) -> Result<OpenAiExchangeDecision> {
+        let exchange = event["exchange_id"].as_str();
+        let attempt = event["attempt"].as_u64();
+        let audit = (event["receipt_audit"].as_str() == Some("pending")).then(|| {
+            event["receipt_audit_attempt_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        });
+        self.buyer_wait_inner(peer, model, exchange, attempt, audit, deadline)
+            .await
+    }
+    async fn buyer_wait_inner(
+        &self,
+        peer: &str,
+        model: &str,
+        exchange: Option<&str>,
+        attempt: Option<u64>,
+        audit_attempt_id: Option<Option<String>>,
+        deadline: std::time::Duration,
+    ) -> Result<OpenAiExchangeDecision> {
         ensure!(self.buyer_enabled(peer).await, "seller not authorized");
         let key = (peer.to_owned(), model.to_owned());
         let start = tokio::time::Instant::now();
@@ -1853,9 +2146,14 @@ impl Engine {
                     self.return_ready_ticket(key, id, epoch);
                     return refusal.map(|refusal| refusal.unwrap_or_else(payment_required));
                 }
-                // Persist the dispatch marker outside the in-memory lock so
-                // disk fsync never stalls concurrent waits or terminal hooks.
-                if let Err(error) = self.service.ledger.mark_metered_dispatched(&id) {
+                // Persist the dispatch marker (and any receipt-audit pending
+                // gate) atomically outside the in-memory lock so disk fsync
+                // never stalls concurrent waits or terminal hooks.
+                if let Err(error) = self
+                    .service
+                    .ledger
+                    .mark_metered_dispatched_with_audit(&id, audit_attempt_id.is_some())
+                {
                     self.return_ready_ticket(key, id, epoch);
                     return Err(error);
                 }
@@ -1877,6 +2175,21 @@ impl Engine {
                                     id: id.clone(),
                                 },
                             );
+                            if let Some(attempt_id) = &audit_attempt_id {
+                                dispatch.audit_by_ticket.set(
+                                    &id,
+                                    AuditGateEntry::Pending(Box::new(PendingAuditGate {
+                                        peer: peer.to_owned(),
+                                        attempt_id: attempt_id.clone(),
+                                        deferred_bill: None,
+                                        created_at: tokio::time::Instant::now(),
+                                    })),
+                                );
+                                dispatch
+                                    .audit_by_exchange
+                                    .touch(exchange, Vec::new)
+                                    .push(id.clone());
+                            }
                             self.lifecycle
                                 .payer_dispatched(&id, exchange, Some(peer), attempt);
                         }
@@ -2104,11 +2417,12 @@ impl Engine {
         Ok(())
     }
     /// Buyer: record that `exchange_id` has ended (waking any lingering
-    /// `buyer_wait`) and return any ticket already claimed for an attempt the
-    /// host proved was never sent to the seller.
-    fn buyer_terminal(&self, event: &Value) -> Result<()> {
+    /// `buyer_wait`), return any ticket already claimed for an attempt the
+    /// host proved was never sent to the seller, and resolve any receipt-audit
+    /// gate for dispatched attempts on this exchange.
+    async fn buyer_terminal(&self, event: &Value) -> Result<Option<(String, Message)>> {
         let Some(exchange) = event["exchange_id"].as_str() else {
-            return Ok(());
+            return Ok(None);
         };
         let history = event["attempt_history"].as_array();
         // A model re-pick within one session uses a fresh per-dispatch
@@ -2125,73 +2439,77 @@ impl Engine {
                 exchanges.push(ex);
             }
         }
-        let claimed = {
+        let (claimed, gated_ids) = {
             let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
             let mut claimed = Vec::new();
+            let mut gated_ids = Vec::new();
             for ex in &exchanges {
                 dispatch.finished.insert(ex);
                 if let Some(tickets) = dispatch.dispatched.remove(ex) {
                     claimed.extend(tickets);
                 }
+                if let Some(ids) = dispatch.audit_by_exchange.remove(ex) {
+                    gated_ids.extend(ids);
+                }
             }
-            claimed
+            (claimed, gated_ids)
         };
         self.changed.notify_waiters();
-        if claimed.is_empty() {
-            return Ok(());
-        }
-        let admission_denied = event["admission_denied"].as_bool().unwrap_or(false);
-        let required_failure = event["required_admission_failure"]
-            .as_bool()
-            .unwrap_or(false);
-        let served_exchange = event["served_exchange_id"].as_str();
-        let served_attempt = event["served_attempt"].as_u64();
-        let served_peer = event["served_target_peer_id"].as_str();
-        let selected_model = event["model"].as_str();
-        let selected_peer = event["target_peer_id"].as_str();
-        let selected_attempt = event["attempt"].as_u64();
-        let last_history_exchange = history
-            .and_then(|entries| entries.last())
-            .and_then(|entry| entry["exchange_id"].as_str());
 
-        for ticket in claimed {
-            let was_served = served_exchange.is_none_or(|se| se == ticket.exchange)
-                && served_peer == Some(ticket.peer.as_str())
-                && (ticket.attempt.is_none() || served_attempt == ticket.attempt);
-            if was_served {
-                continue;
-            }
-            let attempt_denied = ticket.attempt.is_some_and(|attempt| {
-                history.into_iter().flatten().any(|entry| {
-                    entry["admission_denied"].as_bool().unwrap_or(false)
-                        && entry["exchange_id"]
+        let mut reclaimed = BTreeSet::new();
+        if !claimed.is_empty() {
+            let admission_denied = event["admission_denied"].as_bool().unwrap_or(false);
+            let required_failure = event["required_admission_failure"]
+                .as_bool()
+                .unwrap_or(false);
+            let served_exchange = event["served_exchange_id"].as_str();
+            let served_attempt = event["served_attempt"].as_u64();
+            let served_peer = event["served_target_peer_id"].as_str();
+            let selected_model = event["model"].as_str();
+            let selected_peer = event["target_peer_id"].as_str();
+            let selected_attempt = event["attempt"].as_u64();
+            let last_history_exchange = history
+                .and_then(|entries| entries.last())
+                .and_then(|entry| entry["exchange_id"].as_str());
+
+            for ticket in claimed {
+                let was_served = served_exchange.is_none_or(|se| se == ticket.exchange)
+                    && served_peer == Some(ticket.peer.as_str())
+                    && (ticket.attempt.is_none() || served_attempt == ticket.attempt);
+                if was_served {
+                    continue;
+                }
+                let attempt_denied = ticket.attempt.is_some_and(|attempt| {
+                    history.into_iter().flatten().any(|entry| {
+                        entry["admission_denied"].as_bool().unwrap_or(false)
+                            && entry["exchange_id"]
+                                .as_str()
+                                .is_none_or(|id| id == ticket.exchange)
+                            && entry["model"]
+                                .as_str()
+                                .is_none_or(|model| model == ticket.model)
+                            && entry["attempt"].as_u64() == Some(attempt)
+                    })
+                });
+                // Exchange-level `admission_denied` and `required_admission_failure`
+                // belong to the final selected candidate across failover and
+                // model re-picks; match dispatch exchange, model, peer, and
+                // attempt so an earlier sent attempt is never reclaimed.
+                let history_max_for_dispatch = history
+                    .into_iter()
+                    .flatten()
+                    .filter(|entry| {
+                        entry["exchange_id"]
                             .as_str()
                             .is_none_or(|id| id == ticket.exchange)
-                        && entry["model"]
-                            .as_str()
-                            .is_none_or(|model| model == ticket.model)
-                        && entry["attempt"].as_u64() == Some(attempt)
-                })
-            });
-            // Exchange-level `admission_denied` and `required_admission_failure`
-            // belong to the final selected candidate across failover and model
-            // re-picks; match dispatch exchange, model, peer, and attempt so an
-            // earlier sent attempt is never reclaimed.
-            let history_max_for_dispatch = history
-                .into_iter()
-                .flatten()
-                .filter(|entry| {
-                    entry["exchange_id"]
-                        .as_str()
-                        .is_none_or(|id| id == ticket.exchange)
-                        && entry["model"]
-                            .as_str()
-                            .is_none_or(|model| model == ticket.model)
-                })
-                .filter_map(|entry| entry["attempt"].as_u64())
-                .max();
-            let is_last_selection =
-                last_history_exchange.is_none_or(|last_ex| last_ex == ticket.exchange)
+                            && entry["model"]
+                                .as_str()
+                                .is_none_or(|model| model == ticket.model)
+                    })
+                    .filter_map(|entry| entry["attempt"].as_u64())
+                    .max();
+                let is_last_selection = last_history_exchange
+                    .is_none_or(|last_ex| last_ex == ticket.exchange)
                     && selected_model.is_none_or(|model| model == ticket.model)
                     && selected_peer.is_none_or(|peer| peer == ticket.peer)
                     && selected_attempt
@@ -2199,24 +2517,141 @@ impl Engine {
                     && ticket
                         .attempt
                         .is_none_or(|ta| history_max_for_dispatch.is_none_or(|last| ta >= last));
-            let failed_at_admission = (admission_denied || required_failure) && is_last_selection;
-            if !(attempt_denied || failed_at_admission) {
-                continue;
-            }
-            if self.service.ledger.unmark_metered_dispatched(&ticket.id)? {
-                self.lifecycle.payer_reclaimed(&ticket.id);
-                self.return_ready_ticket((ticket.peer, ticket.model), ticket.id, ticket.epoch);
+                let failed_at_admission =
+                    (admission_denied || required_failure) && is_last_selection;
+                if !(attempt_denied || failed_at_admission) {
+                    continue;
+                }
+                if self.service.ledger.unmark_metered_dispatched(&ticket.id)? {
+                    reclaimed.insert(ticket.id.clone());
+                    self.buyer_dispatch
+                        .lock_unpoisoned()
+                        .audit_by_ticket
+                        .remove(&ticket.id);
+                    self.lifecycle.payer_reclaimed(&ticket.id);
+                    self.return_ready_ticket((ticket.peer, ticket.model), ticket.id, ticket.epoch);
+                }
             }
         }
-        Ok(())
+
+        self.resolve_buyer_audit_gates(event, gated_ids, &reclaimed)
+            .await
+    }
+
+    async fn resolve_buyer_audit_gates(
+        &self,
+        event: &Value,
+        gated_ids: Vec<String>,
+        reclaimed: &BTreeSet<String>,
+    ) -> Result<Option<(String, Message)>> {
+        let exchange = event["exchange_id"].as_str();
+        let event_peer = event["target_peer_id"].as_str();
+        let event_attempt_id = event["receipt_audit_attempt_id"].as_str();
+        let verdict = ReceiptAuditVerdict::parse(event["receipt_audit"].as_str());
+        let mut reply = None;
+
+        for id in gated_ids {
+            if reclaimed.contains(&id) {
+                continue;
+            }
+            // Inspect while keeping the Pending entry in place so a concurrent
+            // `receive_settlement` never mistakes this window for a restart.
+            let candidate = {
+                let dispatch = self.buyer_dispatch.lock_unpoisoned();
+                match dispatch.audit_by_ticket.get(&id) {
+                    Some(AuditGateEntry::Pending(pending)) => {
+                        let matched = event_peer == Some(pending.peer.as_str())
+                            && pending
+                                .attempt_id
+                                .as_deref()
+                                .is_some_and(|expected| event_attempt_id == Some(expected));
+                        let reason = if !matched {
+                            Some("verdict_mismatch")
+                        } else if pending.created_at.elapsed() >= self.audit_gate_ttl {
+                            Some("audit_gate_expired")
+                        } else if pending
+                            .deferred_bill
+                            .as_ref()
+                            .is_some_and(bill_invoice_expired)
+                        {
+                            Some("invoice_expired")
+                        } else if !verdict.allows_payment() {
+                            Some(verdict.withhold_reason())
+                        } else {
+                            None
+                        };
+                        Some((pending.peer.clone(), reason))
+                    }
+                    _ => None,
+                }
+            };
+            let Some((peer, deny_reason)) = candidate else {
+                continue;
+            };
+            let target = if deny_reason.is_none() {
+                AuditGate::Allowed
+            } else {
+                AuditGate::Withheld
+            };
+            let persisted_allowed = self
+                .service
+                .ledger
+                .resolve_metered_audit_gate(&id, target)?
+                && target == AuditGate::Allowed;
+            let final_gate = if persisted_allowed {
+                AuditGate::Allowed
+            } else {
+                let _ = self
+                    .service
+                    .ledger
+                    .resolve_metered_audit_gate(&id, AuditGate::Withheld)?;
+                AuditGate::Withheld
+            };
+            let resolved_entry = if final_gate == AuditGate::Allowed {
+                AuditGateEntry::Allowed
+            } else {
+                AuditGateEntry::Withheld
+            };
+            let deferred_bill = {
+                let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
+                match dispatch.audit_by_ticket.get_mut(&id) {
+                    Some(entry @ AuditGateEntry::Pending(_)) => {
+                        let prev = std::mem::replace(entry, resolved_entry);
+                        match prev {
+                            AuditGateEntry::Pending(pending) => pending.deferred_bill,
+                            AuditGateEntry::Allowed | AuditGateEntry::Withheld => None,
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if final_gate == AuditGate::Allowed {
+                if let Some(bill) = deferred_bill {
+                    if bill_invoice_expired(&bill) {
+                        self.finish_withheld_audit(&id, &peer, exchange, Some("invoice_expired"))
+                            .await;
+                    } else if let Some(paid) = self.settle_buyer_bill(id, bill).await? {
+                        reply = Some((peer, paid));
+                    }
+                }
+            } else {
+                self.finish_withheld_audit(
+                    &id,
+                    &peer,
+                    exchange,
+                    Some(deny_reason.unwrap_or("already_withheld")),
+                )
+                .await;
+            }
+        }
+        Ok(reply)
     }
     pub async fn terminal(&self, event: &Value) -> Result<Option<(String, Message)>> {
         if event["phase"] != "exchange_finished" {
             return Ok(None);
         }
         if event["ingress_observation_point"] != "serving_host_ingress" {
-            self.buyer_terminal(event)?;
-            return Ok(None);
+            return self.buyer_terminal(event).await;
         }
         let exchange = event["exchange_id"]
             .as_str()
