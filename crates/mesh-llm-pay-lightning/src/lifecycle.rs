@@ -3,7 +3,8 @@
 //! event contract mesh-llm's host emitted before payments moved into this
 //! plugin; never a ledger, replay service or payment authority.
 use mesh_llm_payments_types::{
-    contract::SettledReceived, metered_wire::AdmissionTerms, pricing::Pricing,
+    contract::SettledReceived, metered_wire::AdmissionTerms, metering::MeteredUsage,
+    pricing::Pricing,
 };
 use mesh_llm_plugin::PluginContext;
 use mesh_llm_wallet::{
@@ -71,6 +72,14 @@ pub struct Event {
     pub payment_hash: Option<String>,
     pub amount_msat: u64,
     pub tokens: Option<u64>,
+    /// The seller's billed token counts, on `billed_usage` only: the bill's
+    /// inclusive counters, so there is no total to add up here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credited_msat: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -115,6 +124,9 @@ impl std::fmt::Debug for Event {
             payment_hash,
             amount_msat,
             tokens,
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
             credited_msat,
             fee_msat,
             preimage,
@@ -137,6 +149,9 @@ impl std::fmt::Debug for Event {
             .field("payment_hash", payment_hash)
             .field("amount_msat", amount_msat)
             .field("tokens", tokens)
+            .field("prompt_tokens", prompt_tokens)
+            .field("completion_tokens", completion_tokens)
+            .field("cached_tokens", cached_tokens)
             .field("credited_msat", credited_msat)
             .field("fee_msat", fee_msat)
             .field("preimage", &preimage.as_ref().map(|_| "<redacted>"))
@@ -252,6 +267,7 @@ impl Exchange {
             Extra {
                 terms: false,
                 tokens: None,
+                usage: None,
                 credited_msat: settled.credited_msat,
                 fee_msat: settled.fee_msat,
                 preimage: settled.preimage.clone(),
@@ -269,6 +285,21 @@ impl Exchange {
             0,
             Extra {
                 tokens: Some(tokens),
+                ..Extra::default()
+            },
+        )
+    }
+
+    /// Payer side: the token usage the seller's bill states.
+    pub fn billed_usage(&self, usage: MeteredUsage) -> Option<Event> {
+        self.event(
+            "billed_usage",
+            "provider_asserted",
+            None,
+            None,
+            0,
+            Extra {
+                usage: Some(usage),
                 ..Extra::default()
             },
         )
@@ -328,6 +359,12 @@ impl Exchange {
             payment_hash,
             amount_msat,
             tokens: extra.tokens,
+            prompt_tokens: extra.usage.map(|usage| usage.prompt_tokens),
+            completion_tokens: extra.usage.map(|usage| usage.completion_tokens),
+            cached_tokens: extra
+                .usage
+                .map(|usage| usage.cached_tokens)
+                .filter(|&cached| cached != 0),
             credited_msat: extra.credited_msat,
             fee_msat: extra.fee_msat,
             preimage,
@@ -349,6 +386,7 @@ struct Extra {
     /// Carry the accepted terms' model and rates (`terms_accepted`).
     terms: bool,
     tokens: Option<u64>,
+    usage: Option<MeteredUsage>,
     credited_msat: Option<u64>,
     fee_msat: Option<u64>,
     preimage: Option<String>,
@@ -454,6 +492,7 @@ struct PayerSettlement {
     invoice: Option<Invoice>,
     payment: Option<Transaction>,
     bill_msat: u64,
+    usage: MeteredUsage,
 }
 
 /// State machine for one live payer admission's lifecycle observation.
@@ -495,7 +534,7 @@ fn payer_dispatch_events(exchange: &Exchange, admission: &PayerAdmission) -> Vec
 fn payer_settlement_events(
     exchange: &Exchange,
     settlement: &PayerSettlement,
-) -> [Option<Event>; 3] {
+) -> [Option<Event>; 4] {
     [
         settlement
             .invoice
@@ -506,6 +545,7 @@ fn payer_settlement_events(
             .as_ref()
             .and_then(|payment| exchange.settled(1, payment)),
         exchange.final_amount(settlement.bill_msat),
+        exchange.billed_usage(settlement.usage),
     ]
 }
 
@@ -828,6 +868,7 @@ impl Lifecycle {
         invoice: Option<&Invoice>,
         payment: Option<&Transaction>,
         bill_msat: u64,
+        usage: MeteredUsage,
     ) {
         let mut events = Vec::new();
         {
@@ -839,6 +880,7 @@ impl Lifecycle {
                         invoice: invoice.cloned(),
                         payment: payment.cloned(),
                         bill_msat,
+                        usage,
                     };
                     events.extend(payer_settlement_events(&exchange, &settlement));
                     payer.closed.insert(id, ());
@@ -855,6 +897,7 @@ impl Lifecycle {
                                 invoice: invoice.cloned(),
                                 payment: payment.cloned(),
                                 bill_msat,
+                                usage,
                             }),
                         },
                     );

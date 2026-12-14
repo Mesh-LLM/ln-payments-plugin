@@ -1231,7 +1231,8 @@ async fn both_sides_publish_lifecycle_events_joined_on_their_exchange() {
             "input_settlement_observed",
             "output_invoice_issued",
             "output_settlement_observed",
-            "final_accounted"
+            "final_accounted",
+            "billed_usage"
         ]
     );
     assert!(
@@ -4498,6 +4499,7 @@ async fn payer_events_survive_dispatch_before_deposit_payment_returns() {
             "output_invoice_issued",
             "output_settlement_observed",
             "final_accounted",
+            "billed_usage",
         ]
     );
     assert!(emitted.iter().all(|e| e.exchange_id == "exchange-race"));
@@ -4935,8 +4937,59 @@ async fn payer_lifecycle_events_distinguish_same_model_failover_attempts() {
     assert!(leg_a.iter().all(|e| e.attempt == Some(1)));
     assert_eq!(
         leg_b.len(),
-        6,
-        "attempt 2 emitted full deposit + final settlement"
+        7,
+        "attempt 2 emitted full deposit + final settlement + billed_usage"
     );
     assert!(leg_b.iter().all(|e| e.attempt == Some(2)));
+}
+
+/// A bill the deposit covers has no final invoice and still states its usage.
+#[tokio::test]
+async fn a_deposit_covered_bill_publishes_its_billed_usage() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id })
+        .await
+        .unwrap();
+    f.buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            Some("buyer-exchange"),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    f.seller.gate(&gate("x", "buyer")).unwrap();
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "x",
+            json!({"prompt_tokens": 1, "completion_tokens": 0}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let Message::Settlement { bill, .. } = &settlement else {
+        panic!("expected a settlement: {settlement:?}");
+    };
+    assert!(bill.invoice.is_none(), "covered by the deposit");
+    f.buyer.channel("seller", settlement).await.unwrap();
+    let published: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let billed: Vec<_> = published
+        .iter()
+        .filter(|e| e.phase == "billed_usage")
+        .collect();
+    assert_eq!(billed.len(), 1);
+    assert_eq!(
+        (
+            billed[0].prompt_tokens,
+            billed[0].completion_tokens,
+            billed[0].cached_tokens
+        ),
+        (Some(1), Some(0), None)
+    );
+    assert!(published.iter().all(|e| e.phase != "output_invoice_issued"));
 }

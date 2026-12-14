@@ -18,6 +18,14 @@ fn terms() -> AdmissionTerms {
     }
 }
 
+fn usage() -> MeteredUsage {
+    MeteredUsage {
+        prompt_tokens: 12,
+        completion_tokens: 5,
+        cached_tokens: 0,
+    }
+}
+
 fn invoice(amount_msat: u64) -> Invoice {
     Invoice {
         bolt11: "lnbc-private".into(),
@@ -258,7 +266,7 @@ async fn nothing_is_emitted_before_dispatch_or_without_a_publisher() {
     lifecycle.payer_dispatched("private-recovery", "exchange", Some("seller"), Some(1));
     assert_eq!(events.try_recv().unwrap().phase, "terms_accepted");
     lifecycle.payer_abandoned("private-recovery");
-    lifecycle.payer_settled("private-recovery", None, None, 1);
+    lifecycle.payer_settled("private-recovery", None, None, 1, usage());
     assert!(events.try_recv().is_err(), "abandoned closes observation");
 }
 /// The accepted terms' rates ride on `terms_accepted` and on no other phase;
@@ -382,7 +390,13 @@ async fn payer_dispatch_before_admission_replays_deposit_and_settlement_in_order
             ("ex-1".into(), "input_settlement_observed"),
         ]
     );
-    lifecycle.payer_settled("early-dispatch", Some(&fin_inv), Some(&fin_pay), 1500);
+    lifecycle.payer_settled(
+        "early-dispatch",
+        Some(&fin_inv),
+        Some(&fin_pay),
+        1500,
+        usage(),
+    );
     let settle_phases: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
         .map(|e| (e.exchange_id, e.phase, e.amount_msat))
         .collect();
@@ -392,6 +406,7 @@ async fn payer_dispatch_before_admission_replays_deposit_and_settlement_in_order
             ("ex-1".into(), "output_invoice_issued", 500),
             ("ex-1".into(), "output_settlement_observed", 1000),
             ("ex-1".into(), "final_accounted", 1500),
+            ("ex-1".into(), "billed_usage", 0),
         ]
     );
 
@@ -399,7 +414,13 @@ async fn payer_dispatch_before_admission_replays_deposit_and_settlement_in_order
     let mut t2 = terms();
     t2.id = "early-settled".into();
     lifecycle.payer_dispatched("early-settled", "ex-2", Some("seller-a"), Some(1));
-    lifecycle.payer_settled("early-settled", Some(&fin_inv), Some(&fin_pay), 1200);
+    lifecycle.payer_settled(
+        "early-settled",
+        Some(&fin_inv),
+        Some(&fin_pay),
+        1200,
+        usage(),
+    );
     assert!(events.try_recv().is_err());
     lifecycle.payer_admitted(&t2, 10_000, Some((dep_inv.clone(), Some(dep_pay.clone()))));
     let all_phases: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
@@ -414,12 +435,13 @@ async fn payer_dispatch_before_admission_replays_deposit_and_settlement_in_order
             ("ex-2".into(), "output_invoice_issued"),
             ("ex-2".into(), "output_settlement_observed"),
             ("ex-2".into(), "final_accounted"),
+            ("ex-2".into(), "billed_usage"),
         ]
     );
     // Replays after close must emit nothing.
     lifecycle.payer_dispatched("early-settled", "ex-2-dup", Some("seller-a"), Some(1));
     lifecycle.payer_admitted(&t2, 10_000, None);
-    lifecycle.payer_settled("early-settled", None, None, 1200);
+    lifecycle.payer_settled("early-settled", None, None, 1200, usage());
     assert!(events.try_recv().is_err());
 
     // Case 3: dispatched -> reclaimed -> admitted -> dispatched on real exchange
@@ -519,7 +541,7 @@ async fn payer_and_provider_state_are_isolated_and_recovery_settle_does_not_leak
 
     // Recovery after restart calling payer_settled on an unknown ID must not
     // emit anything or allocate an entry in the payer map.
-    lifecycle.payer_settled("post-restart-id", None, None, 42);
+    lifecycle.payer_settled("post-restart-id", None, None, 42, usage());
     assert!(events.try_recv().is_err());
     let payer = lock_unpoisoned(&lifecycle.payer);
     assert!(!payer.active.contains_key("post-restart-id"));
@@ -538,10 +560,10 @@ async fn payer_and_provider_state_are_isolated_and_recovery_settle_does_not_leak
         short.id = format!("short-{index}");
         lifecycle.payer_admitted(&short, 100, None);
         lifecycle.payer_dispatched(&short.id, &format!("ex-short-{index}"), None, None);
-        lifecycle.payer_settled(&short.id, None, None, 1);
+        lifecycle.payer_settled(&short.id, None, None, 1, usage());
         while events.try_recv().is_ok() {}
     }
-    lifecycle.payer_settled("long-running", None, None, 99);
+    lifecycle.payer_settled("long-running", None, None, 99, usage());
     let long_events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
     assert!(
         long_events.iter().any(|e| e.exchange_id == "ex-long"
@@ -571,19 +593,19 @@ async fn payer_events_carry_target_peer_and_optional_attempt_in_event_ref() {
         Some((deposit_inv.clone(), Some(deposit_pay.clone()))),
     );
     lifecycle.payer_dispatched("leg-1", "shared-exchange", Some("peer-a"), Some(1));
-    lifecycle.payer_settled("leg-1", Some(&final_inv), Some(&final_pay), 3000);
+    lifecycle.payer_settled("leg-1", Some(&final_inv), Some(&final_pay), 3000, usage());
 
     // Older host omitting `attempt`: `target_peer_id` is still carried, `attempt` is omitted.
     lifecycle.payer_admitted(&leg2, 100, None);
     lifecycle.payer_dispatched("leg-2", "shared-exchange", Some("peer-b"), None);
-    lifecycle.payer_settled("leg-2", None, None, 0);
+    lifecycle.payer_settled("leg-2", None, None, 0, usage());
 
     let emitted: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
     let leg1_events: Vec<_> = emitted
         .iter()
         .filter(|e| e.target_peer_id.as_deref() == Some("peer-a"))
         .collect();
-    assert_eq!(leg1_events.len(), 6);
+    assert_eq!(leg1_events.len(), 7);
     for event in &leg1_events {
         assert_eq!(event.attempt, Some(1));
         let json = serde_json::to_value(event).unwrap();
@@ -598,7 +620,7 @@ async fn payer_events_carry_target_peer_and_optional_attempt_in_event_ref() {
         .iter()
         .filter(|e| e.target_peer_id.as_deref() == Some("peer-b"))
         .collect();
-    assert_eq!(leg2_events.len(), 2);
+    assert_eq!(leg2_events.len(), 3);
     for event in &leg2_events {
         assert_eq!(event.attempt, None);
         let json = serde_json::to_value(event).unwrap();
@@ -607,4 +629,93 @@ async fn payer_events_carry_target_peer_and_optional_attempt_in_event_ref() {
     }
     // terms_digest does not depend on peer or attempt.
     assert_eq!(leg1_events[0].terms_digest, leg2_events[0].terms_digest);
+}
+
+/// The payer states the bill's counts, zero completion included, matching the
+/// fixture consumers test against; no total, and cached only when nonzero.
+#[tokio::test]
+async fn billed_usage_states_the_bills_counts_and_matches_fixture() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_admitted(&terms(), 100, None);
+    lifecycle.payer_dispatched("private-recovery", "exchange", Some("seller"), Some(1));
+    let zero_completion = MeteredUsage {
+        completion_tokens: 0,
+        ..usage()
+    };
+    lifecycle.payer_settled("private-recovery", None, None, 1, zero_completion);
+    let published: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let billed = serde_json::to_value(published.last().unwrap()).unwrap();
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/fixtures/billed_usage.json")).unwrap();
+    assert_eq!(billed, fixture);
+    let mut blank = fixture.clone();
+    blank["event_ref"] = json!("");
+    assert_eq!(
+        digest(&blank).as_deref(),
+        fixture["event_ref"].as_str(),
+        "the fixture recomputes"
+    );
+
+    let exchange = Exchange::new(Role::Payer, "exchange", &terms()).unwrap();
+    let cached = exchange
+        .billed_usage(MeteredUsage {
+            cached_tokens: 4,
+            ..usage()
+        })
+        .unwrap();
+    assert_eq!(
+        (cached.prompt_tokens, cached.completion_tokens),
+        (Some(12), Some(5))
+    );
+    assert_eq!((cached.cached_tokens, cached.tokens), (Some(4), None));
+}
+
+/// The new members do not reach other phases: this `event_ref` was taken
+/// before they existed.
+#[test]
+fn billed_usage_leaves_other_event_refs_unchanged() {
+    let exchange = Exchange::new(Role::Payer, "exchange", &terms()).unwrap();
+    assert_eq!(
+        exchange.final_amount(9).unwrap().event_ref,
+        "a1560b37f0995b25d4881e5da50470f9d8c7bc7f65d6caf63bb3c91f6325cf50"
+    );
+}
+
+/// A count the digest cannot carry drops only `billed_usage`.
+#[tokio::test]
+async fn a_count_past_the_safe_integer_range_drops_only_billed_usage() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_admitted(&terms(), 100, None);
+    lifecycle.payer_dispatched("private-recovery", "exchange", None, None);
+    let huge = MeteredUsage {
+        prompt_tokens: 1 << 53,
+        ..usage()
+    };
+    lifecycle.payer_settled("private-recovery", None, None, 1, huge);
+    let phases: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .map(|e| e.phase)
+        .collect();
+    assert_eq!(phases, ["terms_accepted", "final_accounted"]);
+}
+
+/// With room for one more event, `final_accounted` is kept and `billed_usage` dropped.
+#[tokio::test]
+async fn a_nearly_full_queue_keeps_final_accounted() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_admitted(&terms(), 100, None);
+    lifecycle.payer_dispatched("private-recovery", "exchange", None, None);
+    while events.try_recv().is_ok() {}
+    for index in 0..63 {
+        let mut filler = terms();
+        filler.id = format!("filler-{index}");
+        lifecycle.payer_admitted(&filler, 100, None);
+        lifecycle.payer_dispatched(&filler.id, &format!("ex-{index}"), None, None);
+    }
+    lifecycle.payer_settled("private-recovery", None, None, 1, usage());
+    let published: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(published.len(), 64);
+    assert_eq!(published[63].phase, "final_accounted");
 }

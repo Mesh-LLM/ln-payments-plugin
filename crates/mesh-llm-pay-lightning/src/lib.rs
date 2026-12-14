@@ -852,6 +852,7 @@ impl Engine {
             final_invoice.as_ref(),
             settled.payment.as_ref(),
             settled.bill_msat,
+            bill.usage,
         );
         self.service.finish_metered(&id).await?;
         self.buyer_recover_backoff.lock_unpoisoned().remove(&id);
