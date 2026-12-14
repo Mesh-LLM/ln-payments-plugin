@@ -639,7 +639,7 @@ impl Engine {
                     .await?;
                 self.service.finish_metered(&id).await?;
                 self.release_buyer_admission(peer, &terms.model, &id);
-                self.lifecycle.abandoned(&id);
+                self.lifecycle.payer_abandoned(&id);
                 Ok(self.scoped_quote(peer))
             }
             Message::Ready { id } => self.receive_ready(peer, id),
@@ -2194,7 +2194,7 @@ impl Engine {
             Message::Settlement { id, bill }
         } else {
             self.service.serve_abandon(&id)?;
-            self.lifecycle.abandoned(&id);
+            self.lifecycle.provider_abandoned(&id);
             Message::Abandoned { id }
         };
         Ok(Some((peer, message)))

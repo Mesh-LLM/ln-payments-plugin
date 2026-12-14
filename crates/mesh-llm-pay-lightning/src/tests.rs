@@ -23,6 +23,10 @@ struct Network {
     fail_next_pay: std::sync::atomic::AtomicBool,
     /// The receive fee the fixture's seller wallet deducts from each payment.
     receive_fee: std::sync::atomic::AtomicU64,
+    /// Optional synchronization hooks to hold `Wallet::pay` after crediting
+    /// the seller wallet, reproducing the sweep-Ready-before-pay-returns race.
+    pay_credited: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    hold_next_pay: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 struct Wallet(Arc<Network>, bool);
 /// The fixture's dummy preimage for invoice `number`; never a real secret.
@@ -114,6 +118,13 @@ impl WalletProvider for Wallet {
             .lock()
             .unwrap()
             .insert(invoice.payment_hash.clone(), incoming);
+        if let Some(credited) = self.0.pay_credited.lock().unwrap().take() {
+            let _ = credited.send(());
+        }
+        let hold = self.0.hold_next_pay.lock().unwrap().take();
+        if let Some(release) = hold {
+            let _ = release.await;
+        }
         Ok(payment)
     }
     async fn lookup(&self, hash: &str) -> Result<Option<Transaction>> {
@@ -4386,4 +4397,88 @@ async fn cold_deposit_covered_by_deposit_and_confirmed_by_sweep_is_billed() {
             .as_deref(),
         Some("completed")
     );
+}
+
+#[tokio::test]
+async fn payer_events_survive_dispatch_before_deposit_payment_returns() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission { ref terms, .. } = admission else {
+        panic!("expected cold admission");
+    };
+    let id = terms.id.clone();
+
+    let (credited_tx, credited_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *f.network.pay_credited.lock().unwrap() = Some(credited_tx);
+    *f.network.hold_next_pay.lock().unwrap() = Some(release_rx);
+
+    let pay_task = f.buyer.channel("seller", admission);
+    let race_task = async {
+        // Wait until the seller's wallet has received the deposit while the
+        // buyer's pay_deposit call is still suspended.
+        credited_rx.await.unwrap();
+        let sweep = f.seller.refresh_receipts().await.unwrap();
+        assert!(matches!(
+            &sweep[..],
+            [(peer, Message::Ready { id: ready })] if peer == "buyer" && ready == &id
+        ));
+        for (_, msg) in sweep {
+            f.buyer.channel("seller", msg).await.unwrap();
+        }
+        // Buyer dispatches before pay_deposit returns and calls payer_admitted.
+        assert_eq!(
+            f.buyer
+                .buyer_wait(
+                    "seller",
+                    "model",
+                    Some("exchange-race"),
+                    std::time::Duration::from_secs(1),
+                )
+                .await
+                .unwrap()
+                .decision,
+            Decision::Abstain
+        );
+        // Now allow pay_deposit to return.
+        release_tx.send(()).unwrap();
+    };
+    let (paid, ()) = tokio::join!(pay_task, race_task);
+    paid.unwrap();
+
+    // Serve and settle the exchange so all six payer lifecycle events emit.
+    assert_eq!(
+        f.seller.gate(&gate("seller-ex", "buyer")).unwrap().decision,
+        Decision::Allow
+    );
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "seller-ex",
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    f.buyer.channel("seller", settlement).await.unwrap();
+
+    let emitted: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(
+        emitted.iter().map(|e| e.phase).collect::<Vec<_>>(),
+        vec![
+            "terms_accepted",
+            "input_invoice_issued",
+            "input_settlement_observed",
+            "output_invoice_issued",
+            "output_settlement_observed",
+            "final_accounted",
+        ]
+    );
+    assert!(emitted.iter().all(|e| e.exchange_id == "exchange-race"));
 }
