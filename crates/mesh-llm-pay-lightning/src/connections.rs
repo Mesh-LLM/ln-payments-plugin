@@ -27,6 +27,10 @@ impl Connections {
         state.1 = true;
         true
     }
+    /// Current monotonic connection epoch for `peer`; incremented on every disconnect.
+    pub(crate) fn epoch(&self, peer: &str) -> u64 {
+        self.lock().get(peer).map_or(0, |(epoch, _)| *epoch)
+    }
     /// A handshake this node initiated completed and the peer is still up.
     pub(crate) fn is_connected(&self, peer: &str) -> bool {
         self.lock()

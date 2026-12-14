@@ -91,10 +91,12 @@ impl<V> Recent<V> {
     fn contains(&self, key: &str) -> bool {
         self.map.contains_key(key)
     }
-    fn remove(&mut self, key: &str) {
-        if self.map.remove(key).is_some() {
+    fn remove(&mut self, key: &str) -> Option<V> {
+        let removed = self.map.remove(key);
+        if removed.is_some() {
             self.order.retain(|k| k != key);
         }
+        removed
     }
 }
 
@@ -292,6 +294,35 @@ type InflightExchanges = std::collections::HashMap<
     std::collections::HashMap<String, (String, std::time::Instant)>,
 >;
 
+#[derive(Clone, Debug)]
+struct DispatchedBuyerTicket {
+    exchange: String,
+    epoch: u64,
+    attempt: Option<u64>,
+    peer: String,
+    model: String,
+    id: String,
+}
+
+struct BuyerDispatchState {
+    /// Buyer exchanges whose `exchange_finished` has already arrived, so any
+    /// lingering `buyer_wait` exits immediately without spending a ticket.
+    finished: Recent<()>,
+    /// Tickets claimed by `buyer_wait` for each buyer `exchange_id`, so a
+    /// subsequent `exchange_finished` proving the route was never sent can
+    /// reclaim them.
+    dispatched: Recent<Vec<DispatchedBuyerTicket>>,
+}
+
+impl BuyerDispatchState {
+    fn new(cap: usize) -> Self {
+        Self {
+            finished: Recent::new(cap),
+            dispatched: Recent::new(cap),
+        }
+    }
+}
+
 /// Base backoff between periodic `Recover` probes for one dispatched admission.
 const PERIODIC_RECOVER_BASE: std::time::Duration = std::time::Duration::from_secs(30);
 /// Upper bound on backoff between periodic `Recover` probes for one admission.
@@ -359,6 +390,9 @@ pub struct Engine {
     buyer_ready: std::sync::Mutex<BTreeSet<(String, String)>>,
     /// The ready admissions each `buyer_ready` entry stands for, in arrival order.
     ready_ids: std::sync::Mutex<BTreeMap<(String, String), VecDeque<String>>>,
+    /// Buyer: coordinates `buyer_wait` dispatch claims with buyer-side
+    /// `exchange_finished` reclamation when a route is cut off or denied.
+    buyer_dispatch: std::sync::Mutex<BuyerDispatchState>,
     /// Seller rates refused as above this payer's rate ceiling, by seller and
     /// model. A request for the pair is refused at once while the current
     /// ceiling still refuses them; a raised ceiling drops the entry and quotes
@@ -411,6 +445,7 @@ impl Engine {
             unpriced_ttl: UNPRICED_TTL,
             buyer_ready: Default::default(),
             ready_ids: Default::default(),
+            buyer_dispatch: std::sync::Mutex::new(BuyerDispatchState::new(WANTED_PEERS)),
             refused: Default::default(),
             lifecycle: Default::default(),
             changed: Default::default(),
@@ -1701,12 +1736,36 @@ impl Engine {
         // it, so it is not left to the 28 s wait.
         self.changed.notify_waiters();
     }
+    /// Return a previously popped ready ticket if its connection epoch is still
+    /// current; otherwise clear it from `ready_seen` so a future reconnect's
+    /// `Ready` can accept the unmarked ticket again.
+    fn return_ready_ticket(&self, key: (String, String), id: String, epoch: u64) {
+        if self.connected.epoch(&key.0) == epoch {
+            self.push_ready_ticket_front(key, id);
+        } else {
+            self.ready_seen.lock_unpoisoned().remove(&id);
+        }
+    }
     /// Only an authenticated seller's Ready permits dispatch, never Hello timing.
     pub async fn buyer_wait(
         &self,
         peer: &str,
         model: &str,
         exchange: Option<&str>,
+        deadline: std::time::Duration,
+    ) -> Result<OpenAiExchangeDecision> {
+        self.buyer_wait_attempt(peer, model, exchange, None, deadline)
+            .await
+    }
+    /// [`Self::buyer_wait`] with the host's routing attempt number from
+    /// `backend_selected`, so an undispatched or denied attempt can be matched
+    /// and its ticket reclaimed on `exchange_finished`.
+    pub async fn buyer_wait_attempt(
+        &self,
+        peer: &str,
+        model: &str,
+        exchange: Option<&str>,
+        attempt: Option<u64>,
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
         ensure!(self.buyer_enabled(peer).await, "seller not authorized");
@@ -1717,14 +1776,24 @@ impl Engine {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            if let Some(exchange) = exchange
+                && self
+                    .buyer_dispatch
+                    .lock_unpoisoned()
+                    .finished
+                    .contains(exchange)
+            {
+                return Ok(payment_required());
+            }
             if let Some(refusal) = self.rate_refusal(peer, model)? {
                 return Ok(refusal);
             }
+            let epoch = self.connected.epoch(peer);
             if let Some(id) = self.pop_ready_ticket(&key) {
                 // The policy may have changed while this request waited for
                 // Ready: claim the ticket only if buying is still permitted.
                 if !self.buyer_enabled(peer).await {
-                    self.push_ready_ticket_front(key, id);
+                    self.return_ready_ticket(key, id, epoch);
                     return Ok(payment_required());
                 }
                 // A ticket readied under a higher ceiling stays ready, unsent,
@@ -1732,14 +1801,45 @@ impl Engine {
                 // arrives meanwhile cannot slip past it.
                 let refusal = self.ready_refusal(peer, model, &id);
                 if !matches!(refusal, Ok(None)) {
-                    self.push_ready_ticket_front(key, id);
+                    self.return_ready_ticket(key, id, epoch);
                     return refusal.map(|refusal| refusal.unwrap_or_else(payment_required));
                 }
-                self.release_buyer_admission(peer, model, &id);
-                self.service.ledger.mark_metered_dispatched(&id)?;
-                if let Some(exchange) = exchange {
-                    self.lifecycle.payer_dispatched(&id, exchange);
+                // Persist the dispatch marker outside the in-memory lock so
+                // disk fsync never stalls concurrent waits or terminal hooks.
+                if let Err(error) = self.service.ledger.mark_metered_dispatched(&id) {
+                    self.return_ready_ticket(key, id, epoch);
+                    return Err(error);
                 }
+                let already_finished = {
+                    let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
+                    if let Some(exchange) = exchange
+                        && dispatch.finished.contains(exchange)
+                    {
+                        true
+                    } else {
+                        if let Some(exchange) = exchange {
+                            dispatch.dispatched.touch(exchange, Vec::new).push(
+                                DispatchedBuyerTicket {
+                                    exchange: exchange.to_owned(),
+                                    epoch,
+                                    attempt,
+                                    peer: peer.to_owned(),
+                                    model: model.to_owned(),
+                                    id: id.clone(),
+                                },
+                            );
+                            self.lifecycle.payer_dispatched(&id, exchange);
+                        }
+                        false
+                    }
+                };
+                if already_finished {
+                    if self.service.ledger.unmark_metered_dispatched(&id)? {
+                        self.return_ready_ticket(key, id, epoch);
+                    }
+                    return Ok(payment_required());
+                }
+                self.release_buyer_admission(peer, model, &id);
                 return Ok(OpenAiExchangeDecision::default());
             }
             if self.is_buyer_unpriced(peer, model) {
@@ -1953,10 +2053,119 @@ impl Engine {
         }
         Ok(())
     }
-    pub async fn terminal(&self, event: &Value) -> Result<Option<(String, Message)>> {
-        if event["phase"] != "exchange_finished"
-            || event["ingress_observation_point"] != "serving_host_ingress"
+    /// Buyer: record that `exchange_id` has ended (waking any lingering
+    /// `buyer_wait`) and return any ticket already claimed for an attempt the
+    /// host proved was never sent to the seller.
+    fn buyer_terminal(&self, event: &Value) -> Result<()> {
+        let Some(exchange) = event["exchange_id"].as_str() else {
+            return Ok(());
+        };
+        let history = event["attempt_history"].as_array();
+        // A model re-pick within one session uses a fresh per-dispatch
+        // `exchange_id` on `backend_selected` and `attempt_history`, while
+        // `exchange_finished` keeps the session's initial `exchange_id`.
+        let mut exchanges = vec![exchange];
+        for ex in history
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["exchange_id"].as_str())
+            .chain(event["served_exchange_id"].as_str())
         {
+            if !exchanges.contains(&ex) {
+                exchanges.push(ex);
+            }
+        }
+        let claimed = {
+            let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
+            let mut claimed = Vec::new();
+            for ex in &exchanges {
+                dispatch.finished.insert(ex);
+                if let Some(tickets) = dispatch.dispatched.remove(ex) {
+                    claimed.extend(tickets);
+                }
+            }
+            claimed
+        };
+        self.changed.notify_waiters();
+        if claimed.is_empty() {
+            return Ok(());
+        }
+        let admission_denied = event["admission_denied"].as_bool().unwrap_or(false);
+        let required_failure = event["required_admission_failure"]
+            .as_bool()
+            .unwrap_or(false);
+        let served_exchange = event["served_exchange_id"].as_str();
+        let served_attempt = event["served_attempt"].as_u64();
+        let served_peer = event["served_target_peer_id"].as_str();
+        let selected_model = event["model"].as_str();
+        let selected_peer = event["target_peer_id"].as_str();
+        let selected_attempt = event["attempt"].as_u64();
+        let last_history_exchange = history
+            .and_then(|entries| entries.last())
+            .and_then(|entry| entry["exchange_id"].as_str());
+
+        for ticket in claimed {
+            let was_served = served_exchange.is_none_or(|se| se == ticket.exchange)
+                && served_peer == Some(ticket.peer.as_str())
+                && (ticket.attempt.is_none() || served_attempt == ticket.attempt);
+            if was_served {
+                continue;
+            }
+            let attempt_denied = ticket.attempt.is_some_and(|attempt| {
+                history.into_iter().flatten().any(|entry| {
+                    entry["admission_denied"].as_bool().unwrap_or(false)
+                        && entry["exchange_id"]
+                            .as_str()
+                            .is_none_or(|id| id == ticket.exchange)
+                        && entry["model"]
+                            .as_str()
+                            .is_none_or(|model| model == ticket.model)
+                        && entry["attempt"].as_u64() == Some(attempt)
+                })
+            });
+            // Exchange-level `admission_denied` and `required_admission_failure`
+            // belong to the final selected candidate across failover and model
+            // re-picks; match dispatch exchange, model, peer, and attempt so an
+            // earlier sent attempt is never reclaimed.
+            let history_max_for_dispatch = history
+                .into_iter()
+                .flatten()
+                .filter(|entry| {
+                    entry["exchange_id"]
+                        .as_str()
+                        .is_none_or(|id| id == ticket.exchange)
+                        && entry["model"]
+                            .as_str()
+                            .is_none_or(|model| model == ticket.model)
+                })
+                .filter_map(|entry| entry["attempt"].as_u64())
+                .max();
+            let is_last_selection =
+                last_history_exchange.is_none_or(|last_ex| last_ex == ticket.exchange)
+                    && selected_model.is_none_or(|model| model == ticket.model)
+                    && selected_peer.is_none_or(|peer| peer == ticket.peer)
+                    && selected_attempt
+                        .is_none_or(|attempt| ticket.attempt.is_none_or(|ta| ta == attempt))
+                    && ticket
+                        .attempt
+                        .is_none_or(|ta| history_max_for_dispatch.is_none_or(|last| ta >= last));
+            let failed_at_admission = (admission_denied || required_failure) && is_last_selection;
+            if !(attempt_denied || failed_at_admission) {
+                continue;
+            }
+            if self.service.ledger.unmark_metered_dispatched(&ticket.id)? {
+                self.lifecycle.payer_reclaimed(&ticket.id);
+                self.return_ready_ticket((ticket.peer, ticket.model), ticket.id, ticket.epoch);
+            }
+        }
+        Ok(())
+    }
+    pub async fn terminal(&self, event: &Value) -> Result<Option<(String, Message)>> {
+        if event["phase"] != "exchange_finished" {
+            return Ok(None);
+        }
+        if event["ingress_observation_point"] != "serving_host_ingress" {
+            self.buyer_terminal(event)?;
             return Ok(None);
         }
         let exchange = event["exchange_id"]

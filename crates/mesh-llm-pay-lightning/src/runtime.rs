@@ -411,8 +411,8 @@ async fn run_with_setup(
             let slot = engine.clone();
             let mut context = context.owned();
             Box::pin(async move {
-                let engine = engine_of(&slot)
-                    .map_err(|error| mesh_llm_plugin::PluginError::internal(error.to_string()))?;
+                let engine =
+                    engine_of(&slot).map_err(|error| internal_hook_error(&event, error))?;
                 // Terminal wallet work is detached; it must not consume the hook's deadline.
                 if event["phase"] == "exchange_finished" {
                     tokio::spawn(async move {
@@ -440,20 +440,19 @@ async fn run_with_setup(
                     }
                     // Rates already refused above the ceiling: answer at once,
                     // before any quote or deposit.
-                    if let Some(decision) = engine.rate_refusal(peer, model).map_err(|error| {
-                        mesh_llm_plugin::PluginError::internal(error.to_string())
-                    })? {
+                    if let Some(decision) = engine
+                        .rate_refusal(peer, model)
+                        .map_err(|error| internal_hook_error(&event, error))?
+                    {
                         return Ok(decision);
                     }
                     let result = buyer_dispatch(&engine, peer, &event, &mut context).await;
-                    return result.map_err(|error| {
-                        mesh_llm_plugin::PluginError::internal(error.to_string())
-                    });
+                    return result.map_err(|error| internal_hook_error(&event, error));
                 }
                 let decision = engine
                     .gate_wait(&event, std::time::Duration::from_secs(28))
                     .await
-                    .map_err(|error| mesh_llm_plugin::PluginError::internal(error.to_string()))?;
+                    .map_err(|error| internal_hook_error(&event, error))?;
                 if decision.decision
                     == mesh_llm_plugin::openai_exchange::OpenAiAdmissionDecision::Allow
                 {
@@ -497,8 +496,23 @@ async fn buyer_dispatch(
     .await
     .context("seller handshake deadline exceeded")??;
     let exchange = event["exchange_id"].as_str();
+    let attempt = event["attempt"].as_u64();
     let remaining = until.saturating_duration_since(tokio::time::Instant::now());
-    engine.buyer_wait(peer, model, exchange, remaining).await
+    engine
+        .buyer_wait_attempt(peer, model, exchange, attempt, remaining)
+        .await
+}
+
+fn internal_hook_error(
+    event: &serde_json::Value,
+    error: anyhow::Error,
+) -> mesh_llm_plugin::PluginError {
+    let phase = event["phase"].as_str().unwrap_or("unknown");
+    let exchange = event["exchange_id"].as_str().unwrap_or("-");
+    record_error(&anyhow::anyhow!(
+        "openai exchange hook failed: phase={phase} exchange={exchange}: {error:#}"
+    ));
+    mesh_llm_plugin::PluginError::internal(error.to_string())
 }
 
 pub(crate) fn observe_receipts(

@@ -460,6 +460,26 @@ impl Ledger {
         self.set_setting(&format!("metered-dispatched/{id}"), "1")
     }
 
+    /// Clear the dispatched marker for an open buyer admission that the host
+    /// proved was never sent to the seller, so the ticket can be reused instead
+    /// of stranding future requests. Never clears a closed request or one that
+    /// already has a pinned settlement.
+    pub fn unmark_metered_dispatched(&self, id: &str) -> Result<bool> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let key = format!("metered-dispatched/{id}");
+        let settlement_key = format!("metered-settlement/{id}");
+        let changed = tx.execute(
+            "DELETE FROM settings
+             WHERE key = ?1
+               AND EXISTS (SELECT 1 FROM requests WHERE id = ?2 AND state = 'approved')
+               AND NOT EXISTS (SELECT 1 FROM settings WHERE key = ?3)",
+            params![key, id, settlement_key],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     /// Whether an inference request was durably dispatched for admission `id`.
     pub fn is_metered_dispatched(&self, id: &str) -> Result<bool> {
         Ok(self

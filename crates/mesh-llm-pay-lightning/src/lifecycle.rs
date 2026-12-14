@@ -463,6 +463,9 @@ impl<V> BoundedMap<V> {
 pub struct Lifecycle {
     sender: OnceLock<mpsc::Sender<Event>>,
     payer: Mutex<BoundedMap<PayerAdmission>>,
+    /// Payer admissions currently dispatched to an exchange, retained until
+    /// settled or abandoned so a reclaimed undispatched ticket can restore it.
+    payer_active: Mutex<BoundedMap<PayerAdmission>>,
     provider: Mutex<BoundedMap<ProviderDeposit>>,
     /// Admission ID to its observed exchange, until its final settlement.
     open: Mutex<BoundedMap<Exchange>>,
@@ -592,7 +595,18 @@ impl Lifecycle {
             events.extend(payment.iter().map(|payment| exchange.settled(0, payment)));
         }
         self.emit(events);
+        bounded_insert(&self.payer_active, id, admission);
         bounded_insert(&self.open, id, exchange);
+    }
+
+    /// Payer: an admission claimed for a route the host never dispatched is
+    /// returned to the ready pool; restore its pending admission for the
+    /// exchange that will actually spend it.
+    pub fn payer_reclaimed(&self, id: &str) {
+        lock_unpoisoned(&self.open).remove(id);
+        if let Some(admission) = lock_unpoisoned(&self.payer_active).remove(id) {
+            bounded_insert(&self.payer, id, admission);
+        }
     }
 
     /// Payer: the seller's settlement for `id` was checked and any final paid.
@@ -603,6 +617,7 @@ impl Lifecycle {
         payment: Option<&Transaction>,
         bill_msat: u64,
     ) {
+        lock_unpoisoned(&self.payer_active).remove(id);
         let Some(exchange) = lock_unpoisoned(&self.open).remove(id) else {
             return;
         };
@@ -674,6 +689,7 @@ impl Lifecycle {
     pub fn abandoned(&self, id: &str) {
         lock_unpoisoned(&self.open).remove(id);
         lock_unpoisoned(&self.payer).remove(id);
+        lock_unpoisoned(&self.payer_active).remove(id);
         lock_unpoisoned(&self.provider).remove(id);
     }
 
