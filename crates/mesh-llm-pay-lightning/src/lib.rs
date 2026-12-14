@@ -1418,6 +1418,51 @@ impl Engine {
     /// Quote `peer` a deposit-bearing ticket per model. `only` names the one
     /// model to refill (the one just consumed); otherwise the models the buyer
     /// named in its Hello, or every priced model when it named none.
+    /// Check whether `(peer, model)` already has an outstanding admission that
+    /// should be kept (and replayed) rather than replaced.
+    ///
+    /// Keeps any ticket that is already ready, matches `current` pricing, or
+    /// still carries an active/unconfirmed deposit invoice. Only retires and
+    /// discards an unpaid stale-rate ticket once its deposit (if any) is safely
+    /// retired.
+    async fn reusable_outstanding_admission(
+        &self,
+        peer: &str,
+        model: &str,
+        current: &Pricing,
+    ) -> Result<Option<Option<Message>>> {
+        let Some((old_id, ready, saved)) = self.tickets.outstanding_ticket(peer, model)? else {
+            return Ok(None);
+        };
+        let parsed: Option<Message> = saved.as_deref().map(serde_json::from_str).transpose()?;
+        let stale_deposit = match &parsed {
+            Some(Message::Admission { terms, .. }) if &terms.pricing != current => {
+                Some(terms.deposit_msat)
+            }
+            _ => None,
+        };
+        if !ready && let Some(deposit_msat) = stale_deposit {
+            if deposit_msat == 0 {
+                // Warm zero-deposit quote: guard ticket deletion on `ready=0`
+                // first so a concurrent `receive_paid` readying the ticket wins.
+                if self.tickets.discard_unpaid_if_present(&old_id, peer)? {
+                    self.service.serve_abandon(&old_id)?;
+                    return Ok(None);
+                }
+            } else if self
+                .service
+                .deposit_safely_retired(&old_id, || self.allow_recover_refresh(peer, &old_id))
+                .await?
+                && self.service.ledger.abandon_unpayable_metered(&old_id)?
+            {
+                // Cold deposit quote: ledger atomically refused abandonment if
+                // a late deposit receipt landed first; safe to discard ticket.
+                let _ = self.tickets.discard_unpaid_if_present(&old_id, peer)?;
+                return Ok(None);
+            }
+        }
+        Ok(Some(parsed))
+    }
     async fn quote(&self, peer: &str, only: Option<&str>) -> Result<Vec<Message>> {
         let _quote = self.quote_lock(peer).await;
         let mut replies = vec![];
@@ -1433,9 +1478,12 @@ impl Engine {
             {
                 continue;
             }
-            if self.tickets.outstanding(peer, model)? {
-                if let Some(admission) = self.tickets.admission(peer, model)? {
-                    replies.push(serde_json::from_str(&admission)?);
+            if let Some(replayed) = self
+                .reusable_outstanding_admission(peer, model, pricing)
+                .await?
+            {
+                if let Some(admission) = replayed {
+                    replies.push(admission);
                 }
                 continue;
             }

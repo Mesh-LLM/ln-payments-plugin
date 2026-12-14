@@ -27,6 +27,10 @@ struct Network {
     /// the seller wallet, reproducing the sweep-Ready-before-pay-returns race.
     pay_credited: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     hold_next_pay: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    /// When true, the next created invoice uses an old timestamp past expiry+grace.
+    expire_next_invoice: std::sync::atomic::AtomicBool,
+    /// When true, the next wallet lookup fails.
+    fail_next_lookup: std::sync::atomic::AtomicBool,
 }
 struct Wallet(Arc<Network>, bool);
 /// The fixture's dummy preimage for invoice `number`; never a real secret.
@@ -64,10 +68,23 @@ impl WalletProvider for Wallet {
         Ok(vec![])
     }
     async fn create_invoice(&self, amount: Option<u64>, _: u32) -> Result<Invoice> {
-        Ok(invoice(
-            self.0.next.fetch_add(1, Ordering::SeqCst) + 1,
-            amount.unwrap(),
-        ))
+        let number = self.0.next.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.0.expire_next_invoice.swap(false, Ordering::SeqCst) {
+            let secret = SecretKey::from_slice(&[7; 32]).unwrap();
+            let raw = InvoiceBuilder::new(Currency::Bitcoin)
+                .description("expired offline fixture".into())
+                .payment_hash(PaymentHash(fixture_hash(number)))
+                .payment_secret(PaymentSecret([42; 32]))
+                .timestamp(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
+                .expiry_time(std::time::Duration::from_secs(60))
+                .min_final_cltv_expiry_delta(144)
+                .amount_milli_satoshis(amount.unwrap())
+                .build_signed(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &secret))
+                .unwrap()
+                .to_string();
+            return Invoice::parse(&raw);
+        }
+        Ok(invoice(number, amount.unwrap()))
     }
     async fn pay(
         &self,
@@ -128,6 +145,9 @@ impl WalletProvider for Wallet {
         Ok(payment)
     }
     async fn lookup(&self, hash: &str) -> Result<Option<Transaction>> {
+        if self.0.fail_next_lookup.swap(false, Ordering::SeqCst) {
+            anyhow::bail!("wallet lookup unavailable");
+        }
         let slow = self.0.slow_lookup.lock().unwrap().as_deref() == Some(hash);
         if slow {
             std::future::pending::<()>().await;
@@ -4481,4 +4501,309 @@ async fn payer_events_survive_dispatch_before_deposit_payment_returns() {
         ]
     );
     assert!(emitted.iter().all(|e| e.exchange_id == "exchange-race"));
+}
+
+#[tokio::test]
+async fn seller_keeps_active_deposit_admission_across_price_change() {
+    let mut f = Fixture::new();
+    let high = Pricing {
+        input_msat_per_million: 50_000_000,
+        output_msat_per_million: 50_000_000,
+        cache_discount_percent: 0,
+    };
+    let low = Pricing {
+        input_msat_per_million: 400_000,
+        output_msat_per_million: 400_000,
+        cache_discount_percent: 0,
+    };
+    f.buyer.buying.insert(
+        "model".into(),
+        Pricing {
+            input_msat_per_million: 500_000,
+            output_msat_per_million: 500_000,
+            cache_discount_percent: 0,
+        },
+    );
+
+    // Cold deposit invoice still within expiry+grace: even after the seller
+    // lowers its price, the old admission stays until expiry+grace confirms no
+    // deposit is in flight.
+    f.seller
+        .service
+        .ledger
+        .set_pricing("model", Some(&high))
+        .unwrap();
+    let active_quote = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: active_terms,
+        ..
+    } = &active_quote
+    else {
+        panic!("expected cold admission");
+    };
+    let active_id = active_terms.id.clone();
+    assert_eq!(active_terms.pricing, high);
+    assert!(f.buyer.channel("seller", active_quote).await.is_err());
+
+    f.seller
+        .service
+        .ledger
+        .set_pricing("model", Some(&low))
+        .unwrap();
+    let while_active = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: still_active,
+        ..
+    } = while_active
+    else {
+        panic!("expected admission");
+    };
+    assert_eq!(
+        still_active.id, active_id,
+        "unexpired deposit admission must not be replaced while deposit may be in flight"
+    );
+
+    // Even after a deposit invoice is marked `forgiven`, if a late payment
+    // receipt is recorded before abandonment, `abandon_unpayable_metered`
+    // refuses to abandon the request.
+    let deposit_invoice = f
+        .seller
+        .service
+        .ledger
+        .metered_invoice(
+            &active_id,
+            mesh_llm_payments::ledger::metered_invoices::MeteredInvoiceKind::Deposit,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        f.seller
+            .service
+            .ledger
+            .retire_expired_metered_deposit(&deposit_invoice.invoice.payment_hash)
+            .unwrap()
+    );
+    f.seller
+        .service
+        .ledger
+        .mark_metered_received(&deposit_invoice.invoice.payment_hash)
+        .unwrap();
+    assert!(
+        !f.seller
+            .service
+            .ledger
+            .abandon_unpayable_metered(&active_id)
+            .unwrap(),
+        "late deposit receipt must prevent abandoning the admission"
+    );
+    assert!(
+        f.seller
+            .service
+            .ledger
+            .metered_is_admitted(&active_id)
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn seller_replaces_stale_unpaid_admission_after_price_change_when_safe() {
+    let high = Pricing {
+        input_msat_per_million: 50_000_000,
+        output_msat_per_million: 50_000_000,
+        cache_discount_percent: 0,
+    };
+    let low = Pricing {
+        input_msat_per_million: 400_000,
+        output_msat_per_million: 400_000,
+        cache_discount_percent: 0,
+    };
+
+    // 1. Cold deposit invoice past expiry+grace: if wallet lookup fails, fail
+    //    closed and keep the old admission; once wallet confirms unpaid, retire
+    //    the stale quote and return a fresh admission at `low`.
+    let mut f2 = Fixture::new();
+    f2.buyer.buying.insert(
+        "model".into(),
+        Pricing {
+            input_msat_per_million: 500_000,
+            output_msat_per_million: 500_000,
+            cache_discount_percent: 0,
+        },
+    );
+    f2.seller
+        .service
+        .ledger
+        .set_pricing("model", Some(&high))
+        .unwrap();
+    f2.network.expire_next_invoice.store(true, Ordering::SeqCst);
+    let stale_quote = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: stale_terms, ..
+    } = &stale_quote
+    else {
+        panic!("expected cold admission");
+    };
+    let stale_id = stale_terms.id.clone();
+    assert_eq!(stale_terms.pricing, high);
+    assert!(f2.buyer.channel("seller", stale_quote).await.is_err());
+
+    f2.seller
+        .service
+        .ledger
+        .set_pricing("model", Some(&low))
+        .unwrap();
+    f2.network.fail_next_lookup.store(true, Ordering::SeqCst);
+    let fail_closed = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: kept_on_err, ..
+    } = fail_closed
+    else {
+        panic!("expected kept admission when wallet lookup fails");
+    };
+    assert_eq!(
+        kept_on_err.id, stale_id,
+        "wallet lookup error must fail closed and keep the existing admission"
+    );
+    // An immediate repeat Quote within the recover cooldown must not trigger a
+    // second wallet lookup (prevents Quote-flood wallet DoS).
+    let lookups_before_spam: usize = f2.network.lookups.lock().unwrap().values().sum();
+    let paced = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(matches!(&paced, Message::Admission { terms, .. } if terms.id == stale_id));
+    let lookups_after_spam: usize = f2.network.lookups.lock().unwrap().values().sum();
+    assert_eq!(
+        lookups_after_spam, lookups_before_spam,
+        "repeated Quote during cooldown must not flood seller wallet lookups"
+    );
+    // Clear the cooldown tracker to simulate cooldown expiry, then verify the
+    // next Quote confirms unpaid and replaces the stale admission at `low`.
+    f2.seller.recover_last.lock_unpoisoned().remove(&stale_id);
+
+    let refreshed = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: ref fresh_terms,
+        ..
+    } = refreshed
+    else {
+        panic!("expected fresh admission");
+    };
+    let fresh_id = fresh_terms.id.clone();
+    assert_ne!(fresh_id, stale_id);
+    assert_eq!(fresh_terms.pricing, low);
+    // Buyer reconnect clears refusal cache and accepts the new lower-priced admission.
+    f2.buyer.peer_down("seller");
+    f2.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let paid = f2.buyer.channel("seller", refreshed).await.unwrap();
+    assert!(matches!(&paid[..], [Message::Paid { id }] if id == &fresh_id));
+
+    // 3. A paid (ready) ticket is NEVER replaced when pricing changes.
+    let ready = f2
+        .seller
+        .channel("buyer", paid.into_iter().next().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(&ready[..], [Message::Ready { id }] if id == &fresh_id));
+    let paid_id = fresh_id;
+    f2.seller
+        .service
+        .ledger
+        .set_pricing("model", Some(&high))
+        .unwrap();
+    let kept = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: kept_terms, ..
+    } = kept
+    else {
+        panic!("expected kept admission");
+    };
+    assert_eq!(kept_terms.id, paid_id);
+    assert_eq!(kept_terms.pricing, low);
+
+    // 4. Warm (zero-deposit) unpaid admission: no deposit can be in flight, so
+    //    lowering the price replaces it immediately on the next Quote.
+    assert_eq!(
+        f2.seller
+            .gate(&gate("warm-prep", "buyer"))
+            .unwrap()
+            .decision,
+        Decision::Allow
+    );
+    // Seller is now trusted for "buyer" and has no outstanding ticket.
+    let warm_high = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: warm_high_terms,
+        invoice: warm_inv,
+    } = &warm_high
+    else {
+        panic!("expected warm admission");
+    };
+    assert_eq!(warm_high_terms.deposit_msat, 0);
+    assert!(warm_inv.is_none());
+    let warm_high_id = warm_high_terms.id.clone();
+    assert!(f2.buyer.channel("seller", warm_high).await.is_err());
+
+    f2.seller
+        .service
+        .ledger
+        .set_pricing("model", Some(&low))
+        .unwrap();
+    let warm_low = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: ref warm_low_terms,
+        invoice: None,
+    } = warm_low
+    else {
+        panic!("expected warm fresh admission");
+    };
+    let warm_low_id = warm_low_terms.id.clone();
+    assert_ne!(warm_low_id, warm_high_id);
+    assert_eq!(warm_low_terms.pricing, low);
+    f2.buyer.peer_down("seller");
+    f2.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let warm_paid = f2.buyer.channel("seller", warm_low).await.unwrap();
+    assert!(matches!(&warm_paid[..], [Message::Paid { id }] if id == &warm_low_id));
 }

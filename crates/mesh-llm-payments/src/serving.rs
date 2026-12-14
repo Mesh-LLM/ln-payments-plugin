@@ -38,6 +38,10 @@ const STRIKE_SETTLEMENT_POLL: std::time::Duration = std::time::Duration::from_mi
 /// remote wallets.
 pub(crate) const EXPIRED_DEPOSIT_RETIRE_GRACE_MS: u64 = 5 * 60 * 1_000;
 
+/// Upper bound on the wallet lookup when checking whether an expired deposit
+/// can be retired during re-quoting; a slow wallet fails closed.
+const DEPOSIT_RETIRE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn deposit_past_retire_grace(expires_at_ms: u64, now_ms: u64) -> bool {
     expires_at_ms.saturating_add(EXPIRED_DEPOSIT_RETIRE_GRACE_MS) <= now_ms
 }
@@ -361,6 +365,51 @@ impl PaymentService {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// Whether `request_id`'s deposit invoice (if any) has been safely retired
+    /// after expiry and wallet confirmation so an unpaid admission can be
+    /// replaced without risking a late deposit payment landing on it.
+    ///
+    /// Returns `true` immediately for zero-deposit (warm) admissions or
+    /// already-retired deposits, and `false` while a deposit invoice is paid,
+    /// still active, or within the post-expiry grace window. Once past grace,
+    /// invokes `allow_lookup` before running one bounded wallet lookup, failing
+    /// closed (`Ok(false)`) when rate-limited, timed out, or errored.
+    pub async fn deposit_safely_retired(
+        &self,
+        request_id: &str,
+        allow_lookup: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        let Some(receipt) = self
+            .ledger
+            .metered_invoice(request_id, MeteredInvoiceKind::Deposit)?
+        else {
+            return Ok(true);
+        };
+        if receipt.paid {
+            return Ok(false);
+        }
+        if self.ledger.metered_deposit_retired(request_id)? {
+            return Ok(true);
+        }
+        if !deposit_past_retire_grace(receipt.invoice.expires_at_ms, crate::now_ms()) {
+            return Ok(false);
+        }
+        if !allow_lookup() {
+            return Ok(false);
+        }
+        if !matches!(
+            tokio::time::timeout(
+                DEPOSIT_RETIRE_LOOKUP_TIMEOUT,
+                self.refresh_invoice(&receipt),
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            return Ok(false);
+        }
+        self.ledger.metered_deposit_retired(request_id)
     }
 
     /// Observe one issued invoice without altering an unpaid final debt on
