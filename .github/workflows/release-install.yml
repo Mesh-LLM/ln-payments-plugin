@@ -57,4 +57,7 @@ jobs:
           gh release download ${TAG:+"$TAG"} -R "$GITHUB_REPOSITORY" -D rel -p "pay-lightning-v*-$(rustc -vV | sed -n 's/host: //p').tar.gz"
           archives=("$PWD"/rel/pay-lightning-v*.tar.gz)
           test -f "${archives[0]}"
+          if [ -n "$TAG" ]; then
+            gh attestation verify "${archives[0]}" --repo "$GITHUB_REPOSITORY"
+          fi
           PAY_LIGHTNING_ARCHIVE="${archives[0]}" cargo test -p mesh-llm-pay-lightning --all-features --test plugin_install -- --exact packaged_archive_installs --nocapture

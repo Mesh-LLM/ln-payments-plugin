@@ -29,6 +29,21 @@ to the running wallet provider. Without a wallet provider, payment operations
 are unavailable. If multiple wallet providers are running, select one explicitly
 in the [plugin configuration](crates/mesh-llm-pay-lightning/README.md#explicit-operator-binding-optional).
 
+### Verify a release
+
+Each release publishes a `SHA256SUMS` file covering all four target archives,
+along with GitHub build-provenance attestations for every archive and for
+`SHA256SUMS`. Download the release archives and `SHA256SUMS` into one directory,
+then verify them:
+
+```sh
+sha256sum -c SHA256SUMS
+gh attestation verify <archive> --repo Mesh-LLM/ln-payments-plugin
+```
+
+Pass `--ignore-missing` to `sha256sum` if you downloaded only your target's
+archive, or use `shasum -a 256 -c SHA256SUMS` on macOS.
+
 ## Sell inference
 
 Start `mesh-llm --model <model>`, then set the model's prices in millisatoshis
