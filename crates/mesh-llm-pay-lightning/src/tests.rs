@@ -4807,3 +4807,136 @@ async fn seller_replaces_stale_unpaid_admission_after_price_change_when_safe() {
     let warm_paid = f2.buyer.channel("seller", warm_low).await.unwrap();
     assert!(matches!(&warm_paid[..], [Message::Paid { id }] if id == &warm_low_id));
 }
+
+#[tokio::test]
+async fn payer_lifecycle_events_distinguish_same_model_failover_attempts() {
+    let mut f = Fixture::new();
+    let seller_b_dir = tempfile::tempdir().unwrap();
+    let seller_b_service = Arc::new(
+        PaymentService::with_provider(
+            seller_b_dir.path(),
+            Arc::new(Wallet(f.network.clone(), true)),
+        )
+        .unwrap(),
+    );
+    seller_b_service
+        .ledger
+        .set_pricing("model", Some(&price()))
+        .unwrap();
+    let seller_b = Engine::new(seller_b_service, "706179", 0, seller_b_dir.path()).unwrap();
+    f.buyer.buy_peers.insert("seller-b".into());
+    f.buyer.ask("seller-b", "model");
+
+    let mut events = f.buyer.lifecycle.capture();
+
+    // Prepare tickets on both seller (attempt 1) and seller-b (attempt 2).
+    let id_a = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id_a.clone() })
+        .await
+        .unwrap();
+
+    let adm_b = seller_b
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: ref terms_b, ..
+    } = adm_b
+    else {
+        panic!("expected admission from seller-b");
+    };
+    let id_b = terms_b.id.clone();
+    let paid_b = f.buyer.channel("seller-b", adm_b).await.unwrap().remove(0);
+    seller_b.channel("buyer", paid_b).await.unwrap();
+    f.buyer
+        .channel("seller-b", Message::Ready { id: id_b.clone() })
+        .await
+        .unwrap();
+
+    // Both failover attempts share one exchange_id from the host.
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller",
+                "model",
+                Some("failover-exchange"),
+                Some(1),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    // Attempt 1 fails on seller (no usage -> abandoned), host fails over to attempt 2 on seller-b.
+    assert_eq!(
+        f.seller
+            .gate(&gate("seller-a-ex", "buyer"))
+            .unwrap()
+            .decision,
+        Decision::Allow
+    );
+    let (_, abandoned_a) = f
+        .seller
+        .terminal(&terminal("seller-a-ex", Value::Null))
+        .await
+        .unwrap()
+        .unwrap();
+    f.buyer.channel("seller", abandoned_a).await.unwrap();
+
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller-b",
+                "model",
+                Some("failover-exchange"),
+                Some(2),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert_eq!(
+        seller_b
+            .gate(&gate("seller-b-ex", "buyer"))
+            .unwrap()
+            .decision,
+        Decision::Allow
+    );
+    let (_, settlement_b) = seller_b
+        .terminal(&terminal(
+            "seller-b-ex",
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    f.buyer.channel("seller-b", settlement_b).await.unwrap();
+
+    let emitted: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(emitted.iter().all(|e| e.exchange_id == "failover-exchange"));
+    let leg_a: Vec<_> = emitted
+        .iter()
+        .filter(|e| e.target_peer_id.as_deref() == Some("seller"))
+        .collect();
+    let leg_b: Vec<_> = emitted
+        .iter()
+        .filter(|e| e.target_peer_id.as_deref() == Some("seller-b"))
+        .collect();
+    assert_eq!(
+        leg_a.len(),
+        3,
+        "attempt 1 emitted terms + deposit invoice/settlement"
+    );
+    assert!(leg_a.iter().all(|e| e.attempt == Some(1)));
+    assert_eq!(
+        leg_b.len(),
+        6,
+        "attempt 2 emitted full deposit + final settlement"
+    );
+    assert!(leg_b.iter().all(|e| e.attempt == Some(2)));
+}

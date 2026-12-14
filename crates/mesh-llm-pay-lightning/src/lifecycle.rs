@@ -89,6 +89,14 @@ pub struct Event {
     pub output_msat_per_million: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_discount_percent: Option<u8>,
+    /// Selected seller's authenticated endpoint ID from `backend_selected`,
+    /// carried on payer events so same-model failover attempts can be told apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_peer_id: Option<String>,
+    /// Routing attempt number from `backend_selected`, when supplied by the
+    /// host, carried on payer events to distinguish failover legs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
 }
 
 /// Like a derived `Debug`, but `preimage` prints as `<redacted>`: it is bearer
@@ -114,6 +122,8 @@ impl std::fmt::Debug for Event {
             input_msat_per_million,
             output_msat_per_million,
             cache_discount_percent,
+            target_peer_id,
+            attempt,
         } = self;
         f.debug_struct("Event")
             .field("exchange_id", exchange_id)
@@ -134,6 +144,8 @@ impl std::fmt::Debug for Event {
             .field("input_msat_per_million", input_msat_per_million)
             .field("output_msat_per_million", output_msat_per_million)
             .field("cache_discount_percent", cache_discount_percent)
+            .field("target_peer_id", target_peer_id)
+            .field("attempt", attempt)
             .finish()
     }
 }
@@ -147,16 +159,30 @@ pub struct Exchange {
     role: Role,
     model: String,
     pricing: Pricing,
+    target_peer_id: Option<String>,
+    attempt: Option<u64>,
 }
 
 impl Exchange {
     pub fn new(role: Role, exchange_id: &str, terms: &AdmissionTerms) -> Option<Self> {
+        Self::with_target(role, exchange_id, terms, None, None)
+    }
+
+    pub fn with_target(
+        role: Role,
+        exchange_id: &str,
+        terms: &AdmissionTerms,
+        target_peer_id: Option<String>,
+        attempt: Option<u64>,
+    ) -> Option<Self> {
         Some(Self {
             exchange_id: exchange_id.into(),
             terms_digest: terms_digest(exchange_id, terms)?,
             role,
             model: terms.model.clone(),
             pricing: terms.pricing.clone(),
+            target_peer_id,
+            attempt,
         })
     }
 
@@ -310,6 +336,8 @@ impl Exchange {
             output_msat_per_million: extra.terms.then_some(self.pricing.output_msat_per_million),
             cache_discount_percent: (extra.terms && self.pricing.cache_discount_percent != 0)
                 .then_some(self.pricing.cache_discount_percent),
+            target_peer_id: self.target_peer_id.clone(),
+            attempt: self.attempt,
         };
         event.event_ref = digest(&serde_json::to_value(&event).ok()?)?;
         Some(event)
@@ -415,6 +443,8 @@ struct PayerAdmission {
 #[derive(Clone)]
 struct PayerDispatch {
     exchange_id: String,
+    target_peer_id: Option<String>,
+    attempt: Option<u64>,
 }
 
 /// Payer settlement details buffered when `payer_settled` also arrives before
@@ -672,9 +702,13 @@ impl Lifecycle {
                     dispatch,
                     settlement,
                 }) => {
-                    if let Some(exchange) =
-                        Exchange::new(Role::Payer, &dispatch.exchange_id, &admission.terms)
-                    {
+                    if let Some(exchange) = Exchange::with_target(
+                        Role::Payer,
+                        &dispatch.exchange_id,
+                        &admission.terms,
+                        dispatch.target_peer_id,
+                        dispatch.attempt,
+                    ) {
                         events.extend(payer_dispatch_events(&exchange, &admission));
                         if let Some(settlement) = settlement {
                             events.extend(payer_settlement_events(&exchange, &settlement));
@@ -703,7 +737,13 @@ impl Lifecycle {
     /// Payer: admission `id` is spent on `exchange_id`, the buyer's own
     /// OpenAI exchange. Emits what was observed before the exchange existed,
     /// or buffers the dispatch until `payer_admitted` arrives.
-    pub fn payer_dispatched(&self, id: &str, exchange_id: &str) {
+    pub fn payer_dispatched(
+        &self,
+        id: &str,
+        exchange_id: &str,
+        target_peer_id: Option<&str>,
+        attempt: Option<u64>,
+    ) {
         let mut events = Vec::new();
         {
             let mut payer = lock_unpoisoned(&self.payer);
@@ -717,15 +757,21 @@ impl Lifecycle {
                         PayerState::EarlyDispatched {
                             dispatch: PayerDispatch {
                                 exchange_id: exchange_id.into(),
+                                target_peer_id: target_peer_id.map(str::to_owned),
+                                attempt,
                             },
                             settlement: None,
                         },
                     );
                 }
                 Some(PayerState::Admitted(admission)) => {
-                    if let Some(exchange) =
-                        Exchange::new(Role::Payer, exchange_id, &admission.terms)
-                    {
+                    if let Some(exchange) = Exchange::with_target(
+                        Role::Payer,
+                        exchange_id,
+                        &admission.terms,
+                        target_peer_id.map(str::to_owned),
+                        attempt,
+                    ) {
                         events.extend(payer_dispatch_events(&exchange, &admission));
                         payer.active.insert(
                             id,

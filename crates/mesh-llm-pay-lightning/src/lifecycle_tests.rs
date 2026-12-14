@@ -248,14 +248,14 @@ fn provider_asserts_delivered_watermark_and_issues_every_invoice() {
 async fn nothing_is_emitted_before_dispatch_or_without_a_publisher() {
     let lifecycle = Lifecycle::default();
     lifecycle.payer_admitted(&terms(), 100, None);
-    lifecycle.payer_dispatched("private-recovery", "exchange");
+    lifecycle.payer_dispatched("private-recovery", "exchange", Some("seller"), Some(1));
     let lifecycle = Lifecycle::default();
     let mut events = lifecycle.capture();
     lifecycle.payer_admitted(&terms(), 100, None);
     assert!(events.try_recv().is_err(), "no exchange yet");
-    lifecycle.payer_dispatched("unknown", "exchange");
+    lifecycle.payer_dispatched("unknown", "exchange", Some("seller"), Some(1));
     assert!(events.try_recv().is_err());
-    lifecycle.payer_dispatched("private-recovery", "exchange");
+    lifecycle.payer_dispatched("private-recovery", "exchange", Some("seller"), Some(1));
     assert_eq!(events.try_recv().unwrap().phase, "terms_accepted");
     lifecycle.payer_abandoned("private-recovery");
     lifecycle.payer_settled("private-recovery", None, None, 1);
@@ -316,7 +316,7 @@ async fn a_full_queue_drops_the_newest_events_and_counts_them() {
         let mut terms = terms();
         terms.id = id.clone();
         lifecycle.payer_admitted(&terms, 100, None);
-        lifecycle.payer_dispatched(&id, &format!("exchange-{index}"));
+        lifecycle.payer_dispatched(&id, &format!("exchange-{index}"), Some("seller"), Some(1));
     }
     let delivered = std::iter::from_fn(|| events.try_recv().ok()).count();
     assert_eq!(delivered, 64);
@@ -365,7 +365,7 @@ async fn payer_dispatch_before_admission_replays_deposit_and_settlement_in_order
     let fin_inv = invoice(500);
     let fin_pay = payment(PaymentStatus::Succeeded);
 
-    lifecycle.payer_dispatched("early-dispatch", "ex-1");
+    lifecycle.payer_dispatched("early-dispatch", "ex-1", Some("seller-a"), Some(1));
     assert!(
         events.try_recv().is_err(),
         "nothing emitted until admission arrives"
@@ -398,7 +398,7 @@ async fn payer_dispatch_before_admission_replays_deposit_and_settlement_in_order
     // Case 2: dispatched -> settled -> admitted (all buffered, flushed in order)
     let mut t2 = terms();
     t2.id = "early-settled".into();
-    lifecycle.payer_dispatched("early-settled", "ex-2");
+    lifecycle.payer_dispatched("early-settled", "ex-2", Some("seller-a"), Some(1));
     lifecycle.payer_settled("early-settled", Some(&fin_inv), Some(&fin_pay), 1200);
     assert!(events.try_recv().is_err());
     lifecycle.payer_admitted(&t2, 10_000, Some((dep_inv.clone(), Some(dep_pay.clone()))));
@@ -417,7 +417,7 @@ async fn payer_dispatch_before_admission_replays_deposit_and_settlement_in_order
         ]
     );
     // Replays after close must emit nothing.
-    lifecycle.payer_dispatched("early-settled", "ex-2-dup");
+    lifecycle.payer_dispatched("early-settled", "ex-2-dup", Some("seller-a"), Some(1));
     lifecycle.payer_admitted(&t2, 10_000, None);
     lifecycle.payer_settled("early-settled", None, None, 1200);
     assert!(events.try_recv().is_err());
@@ -425,15 +425,20 @@ async fn payer_dispatch_before_admission_replays_deposit_and_settlement_in_order
     // Case 3: dispatched -> reclaimed -> admitted -> dispatched on real exchange
     let mut t3 = terms();
     t3.id = "early-reclaimed".into();
-    lifecycle.payer_dispatched("early-reclaimed", "ex-cut-off");
+    lifecycle.payer_dispatched("early-reclaimed", "ex-cut-off", Some("seller-a"), Some(1));
     lifecycle.payer_reclaimed("early-reclaimed");
     lifecycle.payer_admitted(&t3, 10_000, None);
     assert!(events.try_recv().is_err());
-    lifecycle.payer_dispatched("early-reclaimed", "ex-real");
+    lifecycle.payer_dispatched("early-reclaimed", "ex-real", Some("seller-a"), Some(2));
     let event = events.try_recv().unwrap();
     assert_eq!(
-        (event.exchange_id.as_str(), event.phase),
-        ("ex-real", "terms_accepted")
+        (
+            event.exchange_id.as_str(),
+            event.phase,
+            event.target_peer_id.as_deref(),
+            event.attempt,
+        ),
+        ("ex-real", "terms_accepted", Some("seller-a"), Some(2))
     );
 
     // Case 4: admitted with deposit -> dispatched -> reclaimed -> replayed
@@ -442,12 +447,22 @@ async fn payer_dispatch_before_admission_replays_deposit_and_settlement_in_order
     let mut t4 = terms();
     t4.id = "reclaim-no-double-deposit".into();
     lifecycle.payer_admitted(&t4, 10_000, Some((dep_inv.clone(), Some(dep_pay.clone()))));
-    lifecycle.payer_dispatched("reclaim-no-double-deposit", "ex-reclaim-1");
+    lifecycle.payer_dispatched(
+        "reclaim-no-double-deposit",
+        "ex-reclaim-1",
+        Some("seller-a"),
+        Some(1),
+    );
     lifecycle.payer_reclaimed("reclaim-no-double-deposit");
     // Seller replaying the saved admission re-runs pay_deposit -> payer_admitted:
     // must not restore the already-published deposit events.
     lifecycle.payer_admitted(&t4, 10_000, Some((dep_inv.clone(), Some(dep_pay.clone()))));
-    lifecycle.payer_dispatched("reclaim-no-double-deposit", "ex-reclaim-2");
+    lifecycle.payer_dispatched(
+        "reclaim-no-double-deposit",
+        "ex-reclaim-2",
+        Some("seller-a"),
+        Some(1),
+    );
     let reclaim_events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
     let deposit_settled: Vec<_> = reclaim_events
         .iter()
@@ -471,7 +486,7 @@ async fn payer_dispatch_before_admission_replays_deposit_and_settlement_in_order
     // Case 5: dispatched -> abandoned -> admitted emits nothing
     let mut t5 = terms();
     t5.id = "early-abandoned".into();
-    lifecycle.payer_dispatched("early-abandoned", "ex-abandoned");
+    lifecycle.payer_dispatched("early-abandoned", "ex-abandoned", Some("seller-a"), Some(1));
     lifecycle.payer_abandoned("early-abandoned");
     lifecycle.payer_admitted(&t5, 10_000, None);
     assert!(events.try_recv().is_err());
@@ -487,7 +502,7 @@ async fn payer_and_provider_state_are_isolated_and_recovery_settle_does_not_leak
     // Both sides sharing an admission ID (e.g. local self-test) must not collide.
     lifecycle.provider_dispatched("same-id", "prov-ex", &shared);
     lifecycle.payer_admitted(&shared, 100, None);
-    lifecycle.payer_dispatched("same-id", "payer-ex");
+    lifecycle.payer_dispatched("same-id", "payer-ex", Some("seller-a"), Some(1));
     assert_eq!(events.try_recv().unwrap().role, Role::Payer);
 
     lifecycle.payer_abandoned("same-id");
@@ -516,13 +531,13 @@ async fn payer_and_provider_state_are_isolated_and_recovery_settle_does_not_leak
     let mut long = terms();
     long.id = "long-running".into();
     lifecycle.payer_admitted(&long, 100, None);
-    lifecycle.payer_dispatched("long-running", "ex-long");
+    lifecycle.payer_dispatched("long-running", "ex-long", Some("seller"), Some(1));
     while events.try_recv().is_ok() {}
     for index in 0..=super::OPEN_LIMIT {
         let mut short = terms();
         short.id = format!("short-{index}");
         lifecycle.payer_admitted(&short, 100, None);
-        lifecycle.payer_dispatched(&short.id, &format!("ex-short-{index}"));
+        lifecycle.payer_dispatched(&short.id, &format!("ex-short-{index}"), None, None);
         lifecycle.payer_settled(&short.id, None, None, 1);
         while events.try_recv().is_ok() {}
     }
@@ -534,4 +549,62 @@ async fn payer_and_provider_state_are_isolated_and_recovery_settle_does_not_leak
             && e.amount_msat == 99),
         "closed tombstones must not evict live in-flight payer exchanges"
     );
+}
+
+#[tokio::test]
+async fn payer_events_carry_target_peer_and_optional_attempt_in_event_ref() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    let deposit_inv = invoice(1000);
+    let deposit_pay = payment(PaymentStatus::Succeeded);
+    let final_inv = invoice(2000);
+    let final_pay = payment(PaymentStatus::Succeeded);
+
+    let mut leg1 = terms();
+    leg1.id = "leg-1".into();
+    let mut leg2 = terms();
+    leg2.id = "leg-2".into();
+
+    lifecycle.payer_admitted(
+        &leg1,
+        100,
+        Some((deposit_inv.clone(), Some(deposit_pay.clone()))),
+    );
+    lifecycle.payer_dispatched("leg-1", "shared-exchange", Some("peer-a"), Some(1));
+    lifecycle.payer_settled("leg-1", Some(&final_inv), Some(&final_pay), 3000);
+
+    // Older host omitting `attempt`: `target_peer_id` is still carried, `attempt` is omitted.
+    lifecycle.payer_admitted(&leg2, 100, None);
+    lifecycle.payer_dispatched("leg-2", "shared-exchange", Some("peer-b"), None);
+    lifecycle.payer_settled("leg-2", None, None, 0);
+
+    let emitted: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let leg1_events: Vec<_> = emitted
+        .iter()
+        .filter(|e| e.target_peer_id.as_deref() == Some("peer-a"))
+        .collect();
+    assert_eq!(leg1_events.len(), 6);
+    for event in &leg1_events {
+        assert_eq!(event.attempt, Some(1));
+        let json = serde_json::to_value(event).unwrap();
+        assert_eq!(json["target_peer_id"], "peer-a");
+        assert_eq!(json["attempt"], 1);
+        let mut blank = json.clone();
+        blank["event_ref"] = json!("");
+        assert_eq!(digest(&blank).unwrap(), event.event_ref);
+    }
+
+    let leg2_events: Vec<_> = emitted
+        .iter()
+        .filter(|e| e.target_peer_id.as_deref() == Some("peer-b"))
+        .collect();
+    assert_eq!(leg2_events.len(), 2);
+    for event in &leg2_events {
+        assert_eq!(event.attempt, None);
+        let json = serde_json::to_value(event).unwrap();
+        assert_eq!(json["target_peer_id"], "peer-b");
+        assert!(json.get("attempt").is_none());
+    }
+    // terms_digest does not depend on peer or attempt.
+    assert_eq!(leg1_events[0].terms_digest, leg2_events[0].terms_digest);
 }

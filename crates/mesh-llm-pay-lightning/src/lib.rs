@@ -1876,7 +1876,8 @@ impl Engine {
                                     id: id.clone(),
                                 },
                             );
-                            self.lifecycle.payer_dispatched(&id, exchange);
+                            self.lifecycle
+                                .payer_dispatched(&id, exchange, Some(peer), attempt);
                         }
                         false
                     }

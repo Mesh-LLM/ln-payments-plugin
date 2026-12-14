@@ -964,7 +964,11 @@ payer exchange: `terms_accepted`, `input_invoice_issued`,
 Events contain `exchange_id`, stable `event_ref`, `terms_digest`, `role` (`payer`
 or `provider`), `phase`, `source`, nullable `segment` (0 = deposit, 1 = final),
 nullable `payment_hash`, nullable `settlement` (`terminal` for wallet success),
-`amount_msat`, and nullable `tokens`. The phase names are kept from the earlier
+`amount_msat`, and nullable `tokens`. Payer events also carry `target_peer_id`
+(the selected seller's authenticated endpoint ID from `backend_selected`) and,
+when the host supplies one, `attempt` (the routing attempt number), so a
+same-model failover's paid leg joins the right attempt; both are covered by
+`event_ref` and omitted on provider events. The phase names are kept from the earlier
 protocol: `input_*` now describes the deposit and `output_*` the final invoice.
 A settlement event also carries the wallet's own numbers when it reported them:
 `fee_msat` (payer: the fee the wallet paid on top of `amount_msat`; provider:
