@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use super::metered::STRIKE_LIMIT;
+use super::metered::{MeteredOutcome, STRIKE_LIMIT};
 use super::{Ledger, read_amount};
 use crate::invoice::Invoice;
 
@@ -198,6 +198,41 @@ impl Ledger {
             [hash],
         )?;
         Ok(changed == 1)
+    }
+
+    /// Whether `request_id`'s deposit invoice was already retired after expiry
+    /// and post-expiry grace confirmation.
+    pub fn metered_deposit_retired(&self, request_id: &str) -> Result<bool> {
+        Ok(self.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metered_invoices WHERE request_id=?1 AND kind='deposit' AND state='forgiven')",
+            [request_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Atomically abandon an `admitted` request that has no unretired deposit
+    /// invoice (`state != 'forgiven'`), so a late deposit receipt recorded
+    /// concurrently prevents abandoning or discarding the ticket. Returns
+    /// `true` when the request is abandoned.
+    pub fn abandon_unpayable_metered(&self, request_id: &str) -> Result<bool> {
+        let connection = self.lock()?;
+        let outcome = serde_json::to_string(&MeteredOutcome::Abandoned)?;
+        connection.execute(
+            "UPDATE metered_requests
+             SET state='abandoned', outcome=?2, bill_msat=NULL, deposit_paid_msat=0, remaining_msat=0
+             WHERE id=?1
+               AND state='admitted'
+               AND NOT EXISTS(
+                   SELECT 1 FROM metered_invoices
+                   WHERE request_id=?1 AND kind='deposit' AND state!='forgiven'
+               )",
+            params![request_id, outcome],
+        )?;
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metered_requests WHERE id=?1 AND state='abandoned')",
+            [request_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// Record an invoice paid. Applies to unpaid and forgiven invoices alike:

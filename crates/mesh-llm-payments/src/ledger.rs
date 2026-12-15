@@ -41,6 +41,38 @@ pub struct Charge {
     pub max_total_msat: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditGate {
+    /// Selected attempt required a receipt audit (`receipt_audit: "pending"`).
+    /// Final usage payment waits for a matching `passed`/`not_drawn` verdict
+    /// and fails closed across restarts if no pending verdict remains in memory.
+    Pending,
+    /// Matching host verdict (`passed` or `not_drawn`) authorized final payment.
+    Allowed,
+    /// Audit failed, was not audited/unverified, absent, unknown, mismatched,
+    /// or arrived after settlement expiry; final usage payment is withheld.
+    Withheld,
+}
+
+impl AuditGate {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Allowed => "allowed",
+            Self::Withheld => "withheld",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "allowed" => Ok(Self::Allowed),
+            "withheld" => Ok(Self::Withheld),
+            other => anyhow::bail!("unknown audit gate state {other}"),
+        }
+    }
+}
+
 pub struct Ledger {
     connection: Mutex<Connection>,
 }
@@ -457,7 +489,94 @@ impl Ledger {
     /// admission `id`, so `receive_settlement` only pays for dispatched work
     /// (including after a restart).
     pub fn mark_metered_dispatched(&self, id: &str) -> Result<()> {
-        self.set_setting(&format!("metered-dispatched/{id}"), "1")
+        self.mark_metered_dispatched_with_audit(id, false)
+    }
+
+    /// Atomically mark admission `id` dispatched and, when `audit_required` is
+    /// true, record a durable `pending` receipt-audit gate so a crash or
+    /// restart before the verdict arrives fails closed instead of paying.
+    pub fn mark_metered_dispatched_with_audit(&self, id: &str, audit_required: bool) -> Result<()> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO settings(key,value) VALUES (?1,'1')
+             ON CONFLICT(key) DO UPDATE SET value='1'",
+            [format!("metered-dispatched/{id}")],
+        )?;
+        if audit_required {
+            tx.execute(
+                "INSERT INTO settings(key,value) VALUES (?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![format!("metered-audit/{id}"), AuditGate::Pending.as_str()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clear the dispatched marker (and any pending audit gate) for an open
+    /// buyer admission that the host proved was never sent to the seller, so
+    /// the ticket can be reused instead of stranding future requests. Never
+    /// clears a closed request or one that already has a pinned settlement.
+    pub fn unmark_metered_dispatched(&self, id: &str) -> Result<bool> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let key = format!("metered-dispatched/{id}");
+        let audit_key = format!("metered-audit/{id}");
+        let settlement_key = format!("metered-settlement/{id}");
+        let changed = tx.execute(
+            "DELETE FROM settings
+             WHERE key = ?1
+               AND EXISTS (SELECT 1 FROM requests WHERE id = ?2 AND state = 'approved')
+               AND NOT EXISTS (SELECT 1 FROM settings WHERE key = ?3)
+               AND NOT EXISTS (SELECT 1 FROM settings WHERE key = ?4 AND value != 'pending')",
+            params![key, id, settlement_key, audit_key],
+        )?;
+        if changed == 1 {
+            tx.execute("DELETE FROM settings WHERE key = ?1", [audit_key])?;
+        }
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Current receipt-audit gate state for buyer admission `id`, if the
+    /// selected attempt required an audit.
+    pub fn metered_audit_gate(&self, id: &str) -> Result<Option<AuditGate>> {
+        self.get_setting(&format!("metered-audit/{id}"))?
+            .map(|value| AuditGate::parse(&value))
+            .transpose()
+    }
+
+    /// Resolve a pending receipt-audit gate to a terminal verdict (`Allowed`
+    /// or `Withheld`). Returns `true` when the gate is now in `target`, or
+    /// `false` if it was already resolved to a different terminal verdict.
+    /// Once `Withheld`, a gate never transitions to `Allowed`.
+    pub fn resolve_metered_audit_gate(&self, id: &str, target: AuditGate) -> Result<bool> {
+        ensure!(
+            matches!(target, AuditGate::Allowed | AuditGate::Withheld),
+            "audit gate resolution must be terminal"
+        );
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let key = format!("metered-audit/{id}");
+        let current: Option<String> = tx
+            .query_row("SELECT value FROM settings WHERE key = ?1", [&key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let result = match current.as_deref().map(AuditGate::parse).transpose()? {
+            Some(AuditGate::Pending) => {
+                tx.execute(
+                    "UPDATE settings SET value = ?1 WHERE key = ?2",
+                    params![target.as_str(), key],
+                )?;
+                true
+            }
+            Some(existing) => existing == target,
+            None => false,
+        };
+        tx.commit()?;
+        Ok(result)
     }
 
     /// Whether an inference request was durably dispatched for admission `id`.

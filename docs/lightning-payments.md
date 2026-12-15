@@ -175,9 +175,31 @@ prefix, at most 4 MiB, `deny_unknown_fields`: `request`, `admission`,
 `error`. Frames of the retired protocols do not parse. The seller reads the
 first frame within 10 seconds and the payer's `Accepted` within 60; the payer
 reads the admission within 300 seconds. The backend may go 300 seconds without
-producing a byte before the request is abandoned. Usage evidence is collected
-from at most 2 MiB of response; beyond that the meter invalidates and the
-request is abandoned.
+producing a byte before the request is abandoned. Usage evidence is collected from at most 2 MiB of response; beyond that the
+meter invalidates and the request is abandoned.
+
+### Receipt-audit gating of final payment
+
+When the host's `backend_selected` event carries `receipt_audit: "pending"`, the
+buyer durably records an audit gate for the claimed admission together with the
+exchange ID, authenticated `target_peer_id`, and host-minted
+`receipt_audit_attempt_id`.
+
+If the seller's `Settlement` arrives before the buyer's `exchange_finished`
+verdict, the buyer parks the bill without paying or blocking the channel lane.
+At `exchange_finished`, the buyer matches the event on exchange ID,
+`target_peer_id`, and `receipt_audit_attempt_id`:
+
+- `passed` or `not_drawn` (before settlement expiry) authorizes and pays the
+  final usage invoice.
+- `not_audited`, `unverified`, `failed`, an absent or unknown status, a
+  mismatched peer or attempt ID, a restart while pending, or a verdict arriving
+  after settlement expiry withholds the final payment permanently and closes the
+  buyer's request locally. The unpaid final remains a debt at the seller, where
+  the existing three-strike rule blocks further admission.
+
+Turns without `receipt_audit: "pending"` are unaffected, and reclaiming an
+unsent ticket after a route cutoff clears its pending audit gate.
 
 ## Wallet and persistence
 
@@ -694,11 +716,14 @@ inference, but does not cancel settlement for already-admitted requests. Manual
 per-inference approval is not supported. Provider/model approvals and price
 browsing are separate future features.
 
-Requests may still include `mesh_payment` to **restrict** the profile for that
-request (for example `{"mode":"free_only"}`). This is not an opt-in or a stored
-setting: requests cannot enable paid use under free-only policy or expand the
-budget. The field is stripped before backend or remote forwarding. Existing
-remote-ingress restrictions remain authoritative.
+The `payments.v1` contract (`RoutingBudgetRequest.request_intent`) retains a
+per-request `mesh_payment` restriction shape (for example
+`{"mode":"free_only"}`), but `pay-lightning`'s `payment_gate` hook does not
+read request bodies or apply `mesh_payment`. Under an `automatic` spending
+policy, including `mesh_payment` such as `{"mode":"free_only"}` on a request
+has no effect and does not prevent a charge. Requests cannot enable paid use
+under a `free_only` policy or expand the budget, and existing remote-ingress
+restrictions remain authoritative.
 
 Routing prefers local inference, eligible paid peers, then free peers. Paid peers
 are ranked by maximum output cost for the exact model, input rate breaking ties.
@@ -956,12 +981,16 @@ payment recovery ID. Older records omit it; there is no SQL schema migration.
 A trusted local plugin declaring `payment.lifecycle.v1` can observe the active
 payer exchange: `terms_accepted`, `input_invoice_issued`,
 `input_settlement_observed`, `output_invoice_issued`,
-`output_settlement_observed`, and `final_accounted`. Subscribe to
+`output_settlement_observed`, `final_accounted`, and `billed_usage`. Subscribe to
 `openai.exchange.v1` as well to obtain the host exchange and join on `exchange_id`.
 Events contain `exchange_id`, stable `event_ref`, `terms_digest`, `role` (`payer`
 or `provider`), `phase`, `source`, nullable `segment` (0 = deposit, 1 = final),
 nullable `payment_hash`, nullable `settlement` (`terminal` for wallet success),
-`amount_msat`, and nullable `tokens`. The phase names are kept from the earlier
+`amount_msat`, and nullable `tokens`. Payer events also carry `target_peer_id`
+(the selected seller's authenticated endpoint ID from `backend_selected`) and,
+when the host supplies one, `attempt` (the routing attempt number), so a
+same-model failover's paid leg joins the right attempt; both are covered by
+`event_ref` and omitted on provider events. The phase names are kept from the earlier
 protocol: `input_*` now describes the deposit and `output_*` the final invoice.
 A settlement event also carries the wallet's own numbers when it reported them:
 `fee_msat` (payer: the fee the wallet paid on top of `amount_msat`; provider:
@@ -982,6 +1011,14 @@ bounded wallet lookup if that record is no longer in memory. When the wallet
 does not answer in time or reports no succeeded payment of that invoice, the
 event carries none of them. Each is omitted when the wallet or the
 `payments.v1` provider did not report it, and is covered by `event_ref`.
+`billed_usage` (`provider_asserted`, `amount_msat` 0, `tokens` null) states
+the token usage on the seller's bill: `prompt_tokens` and `completion_tokens`,
+zero included, and `cached_tokens` only when nonzero. The counters are the
+bill's inclusive ones, so there is no total. A bill the deposit covers states
+its usage too. A request without usage is abandoned and publishes no
+`billed_usage`. A bill with any count above 2^53-1, which the digest cannot
+carry, omits only this event. It follows `final_accounted`, and delivery is
+best-effort: a subscriber that did not receive it has no count, not a zero.
 The payer's `terms_accepted` event also states the accepted terms' price:
 `model`, `input_msat_per_million`, `output_msat_per_million` and, only when the
 seller gives one, `cache_discount_percent`. These are the public terms that

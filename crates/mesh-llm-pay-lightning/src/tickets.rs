@@ -78,8 +78,26 @@ impl Tickets {
         )?;
         Ok(())
     }
-    pub fn admission(&self, peer: &str, model: &str) -> Result<Option<String>> {
-        Ok(self.lock().query_row("SELECT admission FROM tickets WHERE peer=?1 AND model=?2 AND exchange IS NULL AND admission IS NOT NULL ORDER BY rowid LIMIT 1", params![peer,model], |r|r.get(0)).optional()?)
+    /// First unconsumed ticket for `(peer, model)`: `(id, ready, admission)`.
+    pub fn outstanding_ticket(
+        &self,
+        peer: &str,
+        model: &str,
+    ) -> Result<Option<(String, bool, Option<String>)>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT id,ready,admission FROM tickets WHERE peer=?1 AND model=?2 AND exchange IS NULL ORDER BY rowid LIMIT 1",
+                params![peer, model],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?)
     }
     /// The admission message saved for ticket `id`, consumed or not.
     pub fn saved_admission(&self, id: &str) -> Result<Option<String>> {
@@ -94,11 +112,17 @@ impl Tickets {
     /// Drop an admission whose deposit the buyer reports failed. A ticket
     /// that is ready or consumed was paid and is never discarded.
     pub fn discard_unpaid(&self, id: &str, peer: &str) -> Result<()> {
-        self.lock().execute(
+        let _ = self.discard_unpaid_if_present(id, peer)?;
+        Ok(())
+    }
+    /// Same as [`Self::discard_unpaid`], returning `true` when an unconsumed,
+    /// non-ready ticket row was actually removed.
+    pub fn discard_unpaid_if_present(&self, id: &str, peer: &str) -> Result<bool> {
+        let changed = self.lock().execute(
             "DELETE FROM tickets WHERE id=?1 AND peer=?2 AND ready=0 AND exchange IS NULL",
             params![id, peer],
         )?;
-        Ok(())
+        Ok(changed == 1)
     }
     pub fn outstanding(&self, peer: &str, model: &str) -> Result<bool> {
         Ok(self.lock().query_row(

@@ -3,7 +3,8 @@
 //! event contract mesh-llm's host emitted before payments moved into this
 //! plugin; never a ledger, replay service or payment authority.
 use mesh_llm_payments_types::{
-    contract::SettledReceived, metered_wire::AdmissionTerms, pricing::Pricing,
+    contract::SettledReceived, metered_wire::AdmissionTerms, metering::MeteredUsage,
+    pricing::Pricing,
 };
 use mesh_llm_plugin::PluginContext;
 use mesh_llm_wallet::{
@@ -71,6 +72,14 @@ pub struct Event {
     pub payment_hash: Option<String>,
     pub amount_msat: u64,
     pub tokens: Option<u64>,
+    /// The seller's billed token counts, on `billed_usage` only: the bill's
+    /// inclusive counters, so there is no total to add up here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credited_msat: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,6 +98,14 @@ pub struct Event {
     pub output_msat_per_million: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_discount_percent: Option<u8>,
+    /// Selected seller's authenticated endpoint ID from `backend_selected`,
+    /// carried on payer events so same-model failover attempts can be told apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_peer_id: Option<String>,
+    /// Routing attempt number from `backend_selected`, when supplied by the
+    /// host, carried on payer events to distinguish failover legs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
 }
 
 /// Like a derived `Debug`, but `preimage` prints as `<redacted>`: it is bearer
@@ -107,6 +124,9 @@ impl std::fmt::Debug for Event {
             payment_hash,
             amount_msat,
             tokens,
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
             credited_msat,
             fee_msat,
             preimage,
@@ -114,6 +134,8 @@ impl std::fmt::Debug for Event {
             input_msat_per_million,
             output_msat_per_million,
             cache_discount_percent,
+            target_peer_id,
+            attempt,
         } = self;
         f.debug_struct("Event")
             .field("exchange_id", exchange_id)
@@ -127,6 +149,9 @@ impl std::fmt::Debug for Event {
             .field("payment_hash", payment_hash)
             .field("amount_msat", amount_msat)
             .field("tokens", tokens)
+            .field("prompt_tokens", prompt_tokens)
+            .field("completion_tokens", completion_tokens)
+            .field("cached_tokens", cached_tokens)
             .field("credited_msat", credited_msat)
             .field("fee_msat", fee_msat)
             .field("preimage", &preimage.as_ref().map(|_| "<redacted>"))
@@ -134,6 +159,8 @@ impl std::fmt::Debug for Event {
             .field("input_msat_per_million", input_msat_per_million)
             .field("output_msat_per_million", output_msat_per_million)
             .field("cache_discount_percent", cache_discount_percent)
+            .field("target_peer_id", target_peer_id)
+            .field("attempt", attempt)
             .finish()
     }
 }
@@ -147,16 +174,30 @@ pub struct Exchange {
     role: Role,
     model: String,
     pricing: Pricing,
+    target_peer_id: Option<String>,
+    attempt: Option<u64>,
 }
 
 impl Exchange {
     pub fn new(role: Role, exchange_id: &str, terms: &AdmissionTerms) -> Option<Self> {
+        Self::with_target(role, exchange_id, terms, None, None)
+    }
+
+    pub fn with_target(
+        role: Role,
+        exchange_id: &str,
+        terms: &AdmissionTerms,
+        target_peer_id: Option<String>,
+        attempt: Option<u64>,
+    ) -> Option<Self> {
         Some(Self {
             exchange_id: exchange_id.into(),
             terms_digest: terms_digest(exchange_id, terms)?,
             role,
             model: terms.model.clone(),
             pricing: terms.pricing.clone(),
+            target_peer_id,
+            attempt,
         })
     }
 
@@ -226,6 +267,7 @@ impl Exchange {
             Extra {
                 terms: false,
                 tokens: None,
+                usage: None,
                 credited_msat: settled.credited_msat,
                 fee_msat: settled.fee_msat,
                 preimage: settled.preimage.clone(),
@@ -243,6 +285,21 @@ impl Exchange {
             0,
             Extra {
                 tokens: Some(tokens),
+                ..Extra::default()
+            },
+        )
+    }
+
+    /// Payer side: the token usage the seller's bill states.
+    pub fn billed_usage(&self, usage: MeteredUsage) -> Option<Event> {
+        self.event(
+            "billed_usage",
+            "provider_asserted",
+            None,
+            None,
+            0,
+            Extra {
+                usage: Some(usage),
                 ..Extra::default()
             },
         )
@@ -302,6 +359,12 @@ impl Exchange {
             payment_hash,
             amount_msat,
             tokens: extra.tokens,
+            prompt_tokens: extra.usage.map(|usage| usage.prompt_tokens),
+            completion_tokens: extra.usage.map(|usage| usage.completion_tokens),
+            cached_tokens: extra
+                .usage
+                .map(|usage| usage.cached_tokens)
+                .filter(|&cached| cached != 0),
             credited_msat: extra.credited_msat,
             fee_msat: extra.fee_msat,
             preimage,
@@ -310,6 +373,8 @@ impl Exchange {
             output_msat_per_million: extra.terms.then_some(self.pricing.output_msat_per_million),
             cache_discount_percent: (extra.terms && self.pricing.cache_discount_percent != 0)
                 .then_some(self.pricing.cache_discount_percent),
+            target_peer_id: self.target_peer_id.clone(),
+            attempt: self.attempt,
         };
         event.event_ref = digest(&serde_json::to_value(&event).ok()?)?;
         Some(event)
@@ -321,6 +386,7 @@ struct Extra {
     /// Carry the accepted terms' model and rates (`terms_accepted`).
     terms: bool,
     tokens: Option<u64>,
+    usage: Option<MeteredUsage>,
     credited_msat: Option<u64>,
     fee_msat: Option<u64>,
     preimage: Option<String>,
@@ -404,6 +470,83 @@ struct PayerAdmission {
     terms: AdmissionTerms,
     cap: u64,
     deposit: Option<(Invoice, Option<Transaction>)>,
+    /// True once `payer_dispatch_events` already published this admission's
+    /// deposit events on an exchange that was later reclaimed, so a subsequent
+    /// `payer_admitted` replay cannot restore `deposit` and double-emit it.
+    deposit_published: bool,
+}
+
+/// Payer dispatch details buffered when `payer_dispatched` arrives before
+/// `payer_admitted`.
+#[derive(Clone)]
+struct PayerDispatch {
+    exchange_id: String,
+    target_peer_id: Option<String>,
+    attempt: Option<u64>,
+}
+
+/// Payer settlement details buffered when `payer_settled` also arrives before
+/// `payer_admitted`.
+#[derive(Clone)]
+struct PayerSettlement {
+    invoice: Option<Invoice>,
+    payment: Option<Transaction>,
+    bill_msat: u64,
+    usage: MeteredUsage,
+}
+
+/// State machine for one live payer admission's lifecycle observation.
+///
+/// Normally transitions `Admitted -> Open` (and is moved to `closed` on
+/// settlement or abandonment), with `Open -> Admitted` on ticket reclamation.
+/// Because a seller's receipt sweep can emit `Ready` and let `buyer_wait`
+/// dispatch before the buyer's deposit payment RPC returns to `payer_admitted`,
+/// dispatch (and even settlement) can arrive first via `EarlyDispatched`.
+enum PayerState {
+    Admitted(PayerAdmission),
+    EarlyDispatched {
+        dispatch: PayerDispatch,
+        settlement: Option<PayerSettlement>,
+    },
+    Open {
+        admission: PayerAdmission,
+        exchange: Exchange,
+    },
+}
+
+/// Active payer observations kept separate from closed tombstones so
+/// historical completed exchanges never evict live in-flight exchanges.
+#[derive(Default)]
+struct PayerLifecycle {
+    active: BoundedMap<PayerState>,
+    closed: BoundedMap<()>,
+}
+
+fn payer_dispatch_events(exchange: &Exchange, admission: &PayerAdmission) -> Vec<Option<Event>> {
+    let mut events = vec![exchange.accepted(admission.cap)];
+    if let Some((invoice, payment)) = &admission.deposit {
+        events.push(exchange.invoice(0, invoice));
+        events.extend(payment.iter().map(|payment| exchange.settled(0, payment)));
+    }
+    events
+}
+
+fn payer_settlement_events(
+    exchange: &Exchange,
+    settlement: &PayerSettlement,
+) -> [Option<Event>; 4] {
+    [
+        settlement
+            .invoice
+            .as_ref()
+            .and_then(|invoice| exchange.invoice(1, invoice)),
+        settlement
+            .payment
+            .as_ref()
+            .and_then(|payment| exchange.settled(1, payment)),
+        exchange.final_amount(settlement.bill_msat),
+        exchange.billed_usage(settlement.usage),
+    ]
 }
 
 /// A seller deposit received before the exchange that spends it.
@@ -462,10 +605,10 @@ impl<V> BoundedMap<V> {
 #[derive(Default)]
 pub struct Lifecycle {
     sender: OnceLock<mpsc::Sender<Event>>,
-    payer: Mutex<BoundedMap<PayerAdmission>>,
+    payer: Mutex<PayerLifecycle>,
     provider: Mutex<BoundedMap<ProviderDeposit>>,
-    /// Admission ID to its observed exchange, until its final settlement.
-    open: Mutex<BoundedMap<Exchange>>,
+    /// Provider admission ID to its observed exchange, until its final settlement.
+    provider_open: Mutex<BoundedMap<Exchange>>,
     /// Events dropped because the queue was full or closed.
     dropped: Arc<AtomicU64>,
 }
@@ -560,39 +703,162 @@ impl Lifecycle {
     }
 
     /// Payer: an admission was accepted and its deposit (if any) submitted.
+    /// If the ticket was already dispatched (or even settled) before the
+    /// deposit payment returned, replay the buffered lifecycle events in order.
     pub fn payer_admitted(
         &self,
         terms: &AdmissionTerms,
         cap: u64,
         deposit: Option<(Invoice, Option<Transaction>)>,
     ) {
-        bounded_insert(
-            &self.payer,
-            &terms.id,
-            PayerAdmission {
-                terms: terms.clone(),
-                cap,
-                deposit,
-            },
-        );
+        let mut admission = PayerAdmission {
+            terms: terms.clone(),
+            cap,
+            deposit,
+            deposit_published: false,
+        };
+        let mut events = Vec::new();
+        {
+            let mut payer = lock_unpoisoned(&self.payer);
+            if payer.closed.contains_key(&terms.id) {
+                return;
+            }
+            match payer.active.remove(&terms.id) {
+                None => {
+                    payer
+                        .active
+                        .insert(&terms.id, PayerState::Admitted(admission));
+                }
+                Some(PayerState::Admitted(prev)) => {
+                    if prev.deposit_published {
+                        admission.deposit = None;
+                        admission.deposit_published = true;
+                    }
+                    payer
+                        .active
+                        .insert(&terms.id, PayerState::Admitted(admission));
+                }
+                Some(PayerState::EarlyDispatched {
+                    dispatch,
+                    settlement,
+                }) => {
+                    if let Some(exchange) = Exchange::with_target(
+                        Role::Payer,
+                        &dispatch.exchange_id,
+                        &admission.terms,
+                        dispatch.target_peer_id,
+                        dispatch.attempt,
+                    ) {
+                        events.extend(payer_dispatch_events(&exchange, &admission));
+                        if let Some(settlement) = settlement {
+                            events.extend(payer_settlement_events(&exchange, &settlement));
+                            payer.closed.insert(&terms.id, ());
+                        } else {
+                            payer.active.insert(
+                                &terms.id,
+                                PayerState::Open {
+                                    admission,
+                                    exchange,
+                                },
+                            );
+                        }
+                    } else if settlement.is_some() {
+                        payer.closed.insert(&terms.id, ());
+                    }
+                }
+                Some(state @ PayerState::Open { .. }) => {
+                    payer.active.insert(&terms.id, state);
+                }
+            }
+        }
+        self.emit(events);
     }
 
     /// Payer: admission `id` is spent on `exchange_id`, the buyer's own
-    /// OpenAI exchange. Emits what was observed before the exchange existed.
-    pub fn payer_dispatched(&self, id: &str, exchange_id: &str) {
-        let Some(admission) = lock_unpoisoned(&self.payer).remove(id) else {
-            return;
-        };
-        let Some(exchange) = Exchange::new(Role::Payer, exchange_id, &admission.terms) else {
-            return;
-        };
-        let mut events = vec![exchange.accepted(admission.cap)];
-        if let Some((invoice, payment)) = &admission.deposit {
-            events.push(exchange.invoice(0, invoice));
-            events.extend(payment.iter().map(|payment| exchange.settled(0, payment)));
+    /// OpenAI exchange. Emits what was observed before the exchange existed,
+    /// or buffers the dispatch until `payer_admitted` arrives.
+    pub fn payer_dispatched(
+        &self,
+        id: &str,
+        exchange_id: &str,
+        target_peer_id: Option<&str>,
+        attempt: Option<u64>,
+    ) {
+        let mut events = Vec::new();
+        {
+            let mut payer = lock_unpoisoned(&self.payer);
+            if payer.closed.contains_key(id) {
+                return;
+            }
+            match payer.active.remove(id) {
+                None => {
+                    payer.active.insert(
+                        id,
+                        PayerState::EarlyDispatched {
+                            dispatch: PayerDispatch {
+                                exchange_id: exchange_id.into(),
+                                target_peer_id: target_peer_id.map(str::to_owned),
+                                attempt,
+                            },
+                            settlement: None,
+                        },
+                    );
+                }
+                Some(PayerState::Admitted(admission)) => {
+                    if let Some(exchange) = Exchange::with_target(
+                        Role::Payer,
+                        exchange_id,
+                        &admission.terms,
+                        target_peer_id.map(str::to_owned),
+                        attempt,
+                    ) {
+                        events.extend(payer_dispatch_events(&exchange, &admission));
+                        payer.active.insert(
+                            id,
+                            PayerState::Open {
+                                admission,
+                                exchange,
+                            },
+                        );
+                    }
+                }
+                Some(state @ (PayerState::EarlyDispatched { .. } | PayerState::Open { .. })) => {
+                    payer.active.insert(id, state);
+                }
+            }
         }
         self.emit(events);
-        bounded_insert(&self.open, id, exchange);
+    }
+
+    /// Payer: an admission claimed for a route the host never dispatched is
+    /// returned to the ready pool; restore its pending admission (or drop an
+    /// early dispatch) for the exchange that will actually spend it.
+    ///
+    /// When `Open` already published the deposit's `input_invoice_issued` and
+    /// `input_settlement_observed` events, clear `deposit` before restoring so
+    /// the same deposit payment hash is never emitted twice across exchanges.
+    pub fn payer_reclaimed(&self, id: &str) {
+        let mut payer = lock_unpoisoned(&self.payer);
+        match payer.active.remove(id) {
+            Some(PayerState::Open { mut admission, .. }) => {
+                admission.deposit = None;
+                admission.deposit_published = true;
+                payer.active.insert(id, PayerState::Admitted(admission));
+            }
+            Some(PayerState::EarlyDispatched {
+                settlement: None, ..
+            })
+            | None => {}
+            Some(
+                state @ (PayerState::Admitted(_)
+                | PayerState::EarlyDispatched {
+                    settlement: Some(_),
+                    ..
+                }),
+            ) => {
+                payer.active.insert(id, state);
+            }
+        }
     }
 
     /// Payer: the seller's settlement for `id` was checked and any final paid.
@@ -602,15 +868,62 @@ impl Lifecycle {
         invoice: Option<&Invoice>,
         payment: Option<&Transaction>,
         bill_msat: u64,
+        usage: MeteredUsage,
     ) {
-        let Some(exchange) = lock_unpoisoned(&self.open).remove(id) else {
-            return;
-        };
-        self.emit([
-            invoice.and_then(|invoice| exchange.invoice(1, invoice)),
-            payment.and_then(|payment| exchange.settled(1, payment)),
-            exchange.final_amount(bill_msat),
-        ]);
+        let mut events = Vec::new();
+        {
+            let mut payer = lock_unpoisoned(&self.payer);
+            match payer.active.remove(id) {
+                None => {}
+                Some(PayerState::Open { exchange, .. }) => {
+                    let settlement = PayerSettlement {
+                        invoice: invoice.cloned(),
+                        payment: payment.cloned(),
+                        bill_msat,
+                        usage,
+                    };
+                    events.extend(payer_settlement_events(&exchange, &settlement));
+                    payer.closed.insert(id, ());
+                }
+                Some(PayerState::EarlyDispatched {
+                    dispatch,
+                    settlement: None,
+                }) => {
+                    payer.active.insert(
+                        id,
+                        PayerState::EarlyDispatched {
+                            dispatch,
+                            settlement: Some(PayerSettlement {
+                                invoice: invoice.cloned(),
+                                payment: payment.cloned(),
+                                bill_msat,
+                                usage,
+                            }),
+                        },
+                    );
+                }
+                Some(
+                    state @ PayerState::EarlyDispatched {
+                        settlement: Some(_),
+                        ..
+                    },
+                ) => {
+                    payer.active.insert(id, state);
+                }
+                Some(PayerState::Admitted(_)) => {
+                    payer.closed.insert(id, ());
+                }
+            }
+        }
+        self.emit(events);
+    }
+
+    /// Payer: `id` closed without usage; nothing more is observed.
+    pub fn payer_abandoned(&self, id: &str) {
+        let mut payer = lock_unpoisoned(&self.payer);
+        if payer.active.remove(id).is_some() {
+            payer.closed.insert(id, ());
+        }
     }
 
     /// Provider: the deposit for `id` settled in the receiving wallet.
@@ -636,13 +949,13 @@ impl Lifecycle {
                 exchange.received(0, &deposit.invoice, &deposit.settled),
             ]);
         }
-        bounded_insert(&self.open, id, exchange);
+        bounded_insert(&self.provider_open, id, exchange);
     }
 
     /// Provider: the backend's usage was billed; `invoice` is any final owed.
     /// Without a final invoice nothing more is observed for `id`.
     pub fn provider_billed(&self, id: &str, completion_tokens: u64, invoice: Option<&Invoice>) {
-        let mut open = lock_unpoisoned(&self.open);
+        let mut open = lock_unpoisoned(&self.provider_open);
         let Some(exchange) = open.get(id).cloned() else {
             return;
         };
@@ -658,22 +971,21 @@ impl Lifecycle {
 
     /// Provider: whether the final settlement for `id` is still to be observed.
     pub fn provider_final_open(&self, id: &str) -> bool {
-        lock_unpoisoned(&self.open).contains_key(id)
+        lock_unpoisoned(&self.provider_open).contains_key(id)
     }
 
     /// Provider: the final invoice for `id` was received; `settled` is what
     /// the receiving wallet reported for it, empty when it said nothing.
     pub fn provider_final_received(&self, id: &str, invoice: &Invoice, settled: SettledReceived) {
-        let Some(exchange) = lock_unpoisoned(&self.open).remove(id) else {
+        let Some(exchange) = lock_unpoisoned(&self.provider_open).remove(id) else {
             return;
         };
         self.emit([exchange.received(1, invoice, &settled)]);
     }
 
-    /// Either side: `id` closed without usage; nothing more is observed.
-    pub fn abandoned(&self, id: &str) {
-        lock_unpoisoned(&self.open).remove(id);
-        lock_unpoisoned(&self.payer).remove(id);
+    /// Provider: `id` closed without usage; nothing more is observed.
+    pub fn provider_abandoned(&self, id: &str) {
+        lock_unpoisoned(&self.provider_open).remove(id);
         lock_unpoisoned(&self.provider).remove(id);
     }
 

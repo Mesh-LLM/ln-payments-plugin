@@ -23,6 +23,14 @@ struct Network {
     fail_next_pay: std::sync::atomic::AtomicBool,
     /// The receive fee the fixture's seller wallet deducts from each payment.
     receive_fee: std::sync::atomic::AtomicU64,
+    /// Optional synchronization hooks to hold `Wallet::pay` after crediting
+    /// the seller wallet, reproducing the sweep-Ready-before-pay-returns race.
+    pay_credited: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    hold_next_pay: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    /// When true, the next created invoice uses an old timestamp past expiry+grace.
+    expire_next_invoice: std::sync::atomic::AtomicBool,
+    /// When true, the next wallet lookup fails.
+    fail_next_lookup: std::sync::atomic::AtomicBool,
 }
 struct Wallet(Arc<Network>, bool);
 /// The fixture's dummy preimage for invoice `number`; never a real secret.
@@ -60,10 +68,23 @@ impl WalletProvider for Wallet {
         Ok(vec![])
     }
     async fn create_invoice(&self, amount: Option<u64>, _: u32) -> Result<Invoice> {
-        Ok(invoice(
-            self.0.next.fetch_add(1, Ordering::SeqCst) + 1,
-            amount.unwrap(),
-        ))
+        let number = self.0.next.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.0.expire_next_invoice.swap(false, Ordering::SeqCst) {
+            let secret = SecretKey::from_slice(&[7; 32]).unwrap();
+            let raw = InvoiceBuilder::new(Currency::Bitcoin)
+                .description("expired offline fixture".into())
+                .payment_hash(PaymentHash(fixture_hash(number)))
+                .payment_secret(PaymentSecret([42; 32]))
+                .timestamp(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
+                .expiry_time(std::time::Duration::from_secs(60))
+                .min_final_cltv_expiry_delta(144)
+                .amount_milli_satoshis(amount.unwrap())
+                .build_signed(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &secret))
+                .unwrap()
+                .to_string();
+            return Invoice::parse(&raw);
+        }
+        Ok(invoice(number, amount.unwrap()))
     }
     async fn pay(
         &self,
@@ -114,9 +135,19 @@ impl WalletProvider for Wallet {
             .lock()
             .unwrap()
             .insert(invoice.payment_hash.clone(), incoming);
+        if let Some(credited) = self.0.pay_credited.lock().unwrap().take() {
+            let _ = credited.send(());
+        }
+        let hold = self.0.hold_next_pay.lock().unwrap().take();
+        if let Some(release) = hold {
+            let _ = release.await;
+        }
         Ok(payment)
     }
     async fn lookup(&self, hash: &str) -> Result<Option<Transaction>> {
+        if self.0.fail_next_lookup.swap(false, Ordering::SeqCst) {
+            anyhow::bail!("wallet lookup unavailable");
+        }
         let slow = self.0.slow_lookup.lock().unwrap().as_deref() == Some(hash);
         if slow {
             std::future::pending::<()>().await;
@@ -1200,7 +1231,8 @@ async fn both_sides_publish_lifecycle_events_joined_on_their_exchange() {
             "input_settlement_observed",
             "output_invoice_issued",
             "output_settlement_observed",
-            "final_accounted"
+            "final_accounted",
+            "billed_usage"
         ]
     );
     assert!(
@@ -3005,7 +3037,7 @@ async fn concurrent_ready_tickets_for_same_model_are_queued_without_overwrite() 
     assert_eq!(empty.status, Some(402));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn automatic_buyer_allows_unpriced_models_and_free_peers_without_plugin() {
     let mut f = Fixture::new();
     f.buyer.buy_peers.clear();
@@ -3026,7 +3058,7 @@ async fn automatic_buyer_allows_unpriced_models_and_free_peers_without_plugin() 
     for reply in replies {
         f.buyer.channel("seller", reply).await.unwrap();
     }
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let decision = f
         .buyer
         .buyer_wait(
@@ -3038,7 +3070,7 @@ async fn automatic_buyer_allows_unpriced_models_and_free_peers_without_plugin() 
         .await
         .unwrap();
     assert_eq!(decision.decision, Decision::Abstain);
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 
     // 2. Peer WITHOUT pay-lightning never replies on pay.ln.v1: after the short
     //    probe window, buyer_wait abstains and caches it as free.
@@ -3046,7 +3078,7 @@ async fn automatic_buyer_allows_unpriced_models_and_free_peers_without_plugin() 
         .peer_up_for("free-peer", Some("free-model"))
         .await
         .unwrap();
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let decision = f
         .buyer
         .buyer_wait(
@@ -3060,7 +3092,7 @@ async fn automatic_buyer_allows_unpriced_models_and_free_peers_without_plugin() 
     assert_eq!(decision.decision, Decision::Abstain);
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
     // Cached free peer abstains immediately on follow-up requests.
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let second = f
         .buyer
         .buyer_wait(
@@ -3072,7 +3104,7 @@ async fn automatic_buyer_allows_unpriced_models_and_free_peers_without_plugin() 
         .await
         .unwrap();
     assert_eq!(second.decision, Decision::Abstain);
-    assert!(started.elapsed() < std::time::Duration::from_millis(20));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 }
 
 #[tokio::test]
@@ -3356,7 +3388,7 @@ async fn blocked_peer_quote_does_not_stall_honest_buyer_and_deposit_failed_is_ra
     assert!(rejected, "DepositFailed flood must be rate-limited");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn duplicate_inflight_paid_and_recover_floods_do_not_multiply_wallet_calls() {
     let f = Fixture::new();
     let admission = f
@@ -3378,7 +3410,7 @@ async fn duplicate_inflight_paid_and_recover_floods_do_not_multiply_wallet_calls
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     // A duplicate `Paid` for the same id while the first is in flight returns
     // immediately without spawning another wallet wait.
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let dup = f
         .seller
         .channel(
@@ -3390,7 +3422,7 @@ async fn duplicate_inflight_paid_and_recover_floods_do_not_multiply_wallet_calls
         .await
         .unwrap();
     assert!(dup.is_empty());
-    assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
     first_paid.abort();
 
     // Repeated `Recover` within cooldown skips wallet lookup on subsequent calls.
@@ -3409,17 +3441,17 @@ async fn duplicate_inflight_paid_and_recover_floods_do_not_multiply_wallet_calls
     // Now mark the hash slow again: a rapid second `Recover` must hit the
     // cached ledger path instead of touching the slow wallet lookup.
     *f.network.slow_lookup.lock().unwrap() = Some(hash);
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let second = f
         .seller
         .channel("buyer", Message::Recover { id: terms.id })
         .await
         .unwrap();
     assert!(second.is_empty());
-    assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn gate_wait_bounds_parked_waiters_and_rejects_blocked_peer_without_ticket() {
     let f = Fixture::new();
     f.seller
@@ -3447,7 +3479,7 @@ async fn gate_wait_bounds_parked_waiters_and_rejects_blocked_peer_without_ticket
     }
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     // The next ticketless request beyond the tighter cap returns 402 immediately.
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let overflow = f
         .seller
         .gate_wait(
@@ -3457,14 +3489,14 @@ async fn gate_wait_bounds_parked_waiters_and_rejects_blocked_peer_without_ticket
         .await
         .unwrap();
     assert_eq!(overflow.status, Some(402));
-    assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
     for task in parked {
         task.abort();
     }
 
     // Disconnecting clears `known` so further unpaid requests don't park either.
     f.seller.peer_down("flooder");
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let after_down = f
         .seller
         .gate_wait(
@@ -3474,7 +3506,7 @@ async fn gate_wait_bounds_parked_waiters_and_rejects_blocked_peer_without_ticket
         .await
         .unwrap();
     assert_eq!(after_down.status, Some(402));
-    assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 }
 
 #[tokio::test]
@@ -3587,7 +3619,7 @@ async fn inflight_exchange_is_released_even_when_terminal_errors() {
     assert_eq!(f.seller.inflight_exchange_count("buyer"), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn paid_for_discarded_ticket_does_not_wait_and_paid_refresh_is_paced() {
     let f = Fixture::new();
     let admission = f
@@ -3615,14 +3647,14 @@ async fn paid_for_discarded_ticket_does_not_wait_and_paid_refresh_is_paced() {
     // Even if lookup would hang forever, Paid for a discarded ticket returns
     // immediately instead of parking a worker for 60 s.
     *f.network.slow_lookup.lock().unwrap() = Some(inv.payment_hash);
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let replies = f
         .seller
         .channel("buyer", Message::Paid { id: terms.id })
         .await
         .unwrap();
     assert!(replies.is_empty());
-    assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 }
 
 #[tokio::test]
@@ -3783,6 +3815,1765 @@ async fn ready_seen_eviction_cannot_resurrect_consumed_or_completed_ticket() {
             .await
             .unwrap()
             .status,
+        Some(402)
+    );
+}
+
+#[tokio::test]
+async fn buyer_reclaims_ticket_when_host_denies_or_cuts_off_route() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+
+    // Claim the ready ticket for exchange-1, then simulate the host cutting off
+    // backend_selected on a shared deadline (503 required_admission_failure).
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller",
+                "model",
+                Some("exchange-1"),
+                Some(1),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert!(f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
+    while events.try_recv().is_ok() {}
+
+    assert!(
+        f.buyer
+            .terminal(&json!({
+                "phase": "exchange_finished",
+                "ingress_observation_point": "gateway_ingress",
+                "exchange_id": "exchange-1",
+                "required_admission_failure": true,
+                "admission_denied": false,
+                "status": 503,
+                "attempt_history": [{"exchange_id": "exchange-1", "attempt": 1}],
+            }))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !f.buyer.service.ledger.is_metered_dispatched(&id).unwrap(),
+        "unsent ticket must be unmarked so reconnects and future requests can reuse it"
+    );
+
+    // Next request uses the reclaimed ticket immediately, including when another
+    // plugin denies attempt 1 and attempt 2 serves elsewhere.
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller",
+                "model",
+                Some("exchange-2"),
+                Some(1),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    let reclaimed_events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(
+        reclaimed_events
+            .iter()
+            .any(|event| event.exchange_id == "exchange-2" && event.phase == "terms_accepted"),
+        "reclaimed ticket must emit fresh payer lifecycle events on the real exchange"
+    );
+    assert!(
+        f.buyer
+            .terminal(&json!({
+                "phase": "exchange_finished",
+                "ingress_observation_point": "gateway_ingress",
+                "exchange_id": "exchange-2",
+                "required_admission_failure": false,
+                "admission_denied": false,
+                "served_attempt": 2,
+                "served_target_peer_id": "other-seller",
+                "attempt_history": [
+                    {"exchange_id": "exchange-2", "attempt": 1, "admission_denied": true},
+                    {"exchange_id": "exchange-2", "attempt": 2}
+                ],
+            }))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !f.buyer.service.ledger.is_metered_dispatched(&id).unwrap(),
+        "ticket denied in attempt_history while another peer served must be reclaimed"
+    );
+
+    // If the seller disconnects before the host delivers exchange_finished,
+    // reclamation clears the durable dispatch marker so a future reconnect can
+    // accept Ready again, but does NOT push the ticket back into ready_ids for
+    // the dead connection epoch.
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller",
+                "model",
+                Some("exchange-down"),
+                Some(1),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    f.buyer.peer_down("seller");
+    assert!(
+        f.buyer
+            .terminal(&json!({
+                "phase": "exchange_finished",
+                "ingress_observation_point": "gateway_ingress",
+                "exchange_id": "exchange-down",
+                "required_admission_failure": true,
+                "admission_denied": false,
+                "status": 503,
+                "attempt_history": [{"exchange_id": "exchange-down", "attempt": 1}],
+            }))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller",
+                "model",
+                Some("exchange-after-down"),
+                Some(1),
+                std::time::Duration::from_millis(10),
+            )
+            .await
+            .unwrap()
+            .status,
+        Some(402),
+        "reclamation after peer_down must not resurrect a ticket in ready_ids"
+    );
+
+    // After reconnecting and receiving Ready again, the unmarked ticket works,
+    // and an earlier attempt that actually ran must NOT be reclaimed when a
+    // later attempt fails required admission.
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller",
+                "model",
+                Some("exchange-3"),
+                Some(1),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert!(
+        f.buyer
+            .terminal(&json!({
+                "phase": "exchange_finished",
+                "ingress_observation_point": "gateway_ingress",
+                "exchange_id": "exchange-3",
+                "required_admission_failure": true,
+                "admission_denied": false,
+                "attempt_history": [
+                    {"exchange_id": "exchange-3", "attempt": 1},
+                    {"exchange_id": "exchange-3", "attempt": 2}
+                ],
+            }))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f.buyer.service.ledger.is_metered_dispatched(&id).unwrap(),
+        "an earlier attempt that already ran must stay dispatched"
+    );
+}
+
+#[tokio::test]
+async fn admission_denied_on_later_attempt_does_not_reclaim_earlier_sent_ticket() {
+    // Attempt 1 is sent to seller (not denied), fails mid-flight, and attempt 2
+    // (last candidate) is denied by another plugin, setting exchange-level
+    // `admission_denied: true`. Attempt 1's ticket must NOT be reclaimed.
+    let f = Fixture::new();
+    let id_sent = f.prepare().await;
+    f.buyer
+        .channel(
+            "seller",
+            Message::Ready {
+                id: id_sent.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller",
+                "model",
+                Some("exchange-4"),
+                Some(1),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert!(
+        f.buyer
+            .terminal(&json!({
+                "phase": "exchange_finished",
+                "ingress_observation_point": "gateway_ingress",
+                "exchange_id": "exchange-4",
+                "required_admission_failure": false,
+                "admission_denied": true,
+                "attempt_history": [
+                    {"exchange_id": "exchange-4", "attempt": 1},
+                    {"exchange_id": "exchange-4", "attempt": 2, "admission_denied": true}
+                ],
+            }))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f.buyer
+            .service
+            .ledger
+            .is_metered_dispatched(&id_sent)
+            .unwrap(),
+        "exchange-level admission_denied from attempt 2 must not reclaim attempt 1's sent ticket"
+    );
+
+    // Same guard when attempt_history is capped at 16 entries and a 17th
+    // candidate is denied at admission (carrying top-level `attempt: 17`):
+    // attempt 16 was already sent and must NOT be treated as the last attempt.
+    let f17 = Fixture::new();
+    let id16 = f17.prepare().await;
+    f17.buyer
+        .channel("seller", Message::Ready { id: id16.clone() })
+        .await
+        .unwrap();
+    assert_eq!(
+        f17.buyer
+            .buyer_wait_attempt(
+                "seller",
+                "model",
+                Some("exchange-17"),
+                Some(16),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert!(
+        f17.buyer
+            .terminal(&json!({
+                "phase": "exchange_finished",
+                "ingress_observation_point": "gateway_ingress",
+                "exchange_id": "exchange-17",
+                "attempt": 17,
+                "required_admission_failure": false,
+                "admission_denied": true,
+                "attempt_history": [
+                    {"exchange_id": "exchange-17", "attempt": 16}
+                ],
+            }))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f17.buyer
+            .service
+            .ledger
+            .is_metered_dispatched(&id16)
+            .unwrap(),
+        "top-level attempt 17 must keep attempt 16 dispatched when attempt_history was capped at 16"
+    );
+}
+
+#[tokio::test]
+async fn model_repick_attempt_one_denial_does_not_reclaim_initial_model_sent_ticket() {
+    let f = Fixture::new();
+    f.seller
+        .service
+        .ledger
+        .set_pricing("model-b", Some(&price()))
+        .unwrap();
+    f.buyer.ask("seller", "model-b");
+
+    // Prepare tickets for both "model" (model A) and "model-b" (model B) on the
+    // same seller so peer alone cannot distinguish the two dispatches.
+    let id_a = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id_a.clone() })
+        .await
+        .unwrap();
+    let quote_b = f
+        .seller
+        .channel(
+            "buyer",
+            Message::Hello {
+                version: 1,
+                models: vec!["model-b".into()],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(quote_b.is_empty());
+    let adm_b = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m, Message::Admission { terms, .. } if terms.model == "model-b"))
+        .expect("expected admission for model-b");
+    let Message::Admission {
+        terms: ref terms_b, ..
+    } = adm_b
+    else {
+        unreachable!();
+    };
+    let id_b = terms_b.id.clone();
+    let paid_b = f.buyer.channel("seller", adm_b).await.unwrap().remove(0);
+    f.seller.channel("buyer", paid_b).await.unwrap();
+    f.buyer
+        .channel("seller", Message::Ready { id: id_b.clone() })
+        .await
+        .unwrap();
+
+    // Model A attempt 1 is claimed and sent under the session's initial exchange ID.
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller",
+                "model",
+                Some("exchange-repick-1"),
+                Some(1),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    // Model A returns a retryable error; host re-picks model B with a fresh
+    // per-dispatch exchange ID and attempt restarted at 1, then another plugin
+    // denies model B at admission.
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller",
+                "model-b",
+                Some("exchange-repick-2"),
+                Some(1),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert!(
+        f.buyer
+            .terminal(&json!({
+                "phase": "exchange_finished",
+                "ingress_observation_point": "gateway_ingress",
+                "exchange_id": "exchange-repick-1",
+                "model": "model-b",
+                "target_peer_id": "seller",
+                "attempt": 1,
+                "required_admission_failure": false,
+                "admission_denied": true,
+                "attempt_history": [
+                    {"exchange_id": "exchange-repick-1", "model": "model", "attempt": 1},
+                    {
+                        "exchange_id": "exchange-repick-2",
+                        "model": "model-b",
+                        "attempt": 1,
+                        "admission_denied": true
+                    }
+                ],
+            }))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    assert!(
+        f.buyer.service.ledger.is_metered_dispatched(&id_a).unwrap(),
+        "initial model's sent ticket (attempt 1) must stay dispatched across a model re-pick denial"
+    );
+    assert!(
+        !f.buyer.service.ledger.is_metered_dispatched(&id_b).unwrap(),
+        "re-picked model's denied ticket (attempt 1) must be reclaimed"
+    );
+    // The reclaimed model-b ticket is immediately reusable for the next request.
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller",
+                "model-b",
+                Some("exchange-repick-next"),
+                Some(1),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+}
+
+#[tokio::test]
+async fn lingering_buyer_wait_exits_without_spending_ticket_after_exchange_finishes() {
+    let f = Fixture::new();
+    for (exchange, event) in [
+        (
+            "exchange-cutoff",
+            json!({
+                "phase": "exchange_finished",
+                "ingress_observation_point": "gateway_ingress",
+                "exchange_id": "exchange-cutoff",
+                "required_admission_failure": true,
+                "admission_denied": false,
+                "status": 503,
+            }),
+        ),
+        (
+            "exchange-client-cancel",
+            json!({
+                "phase": "exchange_finished",
+                "ingress_observation_point": "gateway_ingress",
+                "exchange_id": "exchange-client-cancel",
+                "required_admission_failure": false,
+                "admission_denied": false,
+                "status": 499,
+            }),
+        ),
+    ] {
+        let waiter = f.buyer.buyer_wait_attempt(
+            "seller",
+            "model",
+            Some(exchange),
+            Some(1),
+            std::time::Duration::from_secs(28),
+        );
+        let finish = async {
+            tokio::task::yield_now().await;
+            assert!(f.buyer.terminal(&event).await.unwrap().is_none());
+        };
+        let (decision, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(waiter, finish)
+        })
+        .await
+        .expect("buyer_wait must wake immediately when exchange_finished arrives");
+        assert_eq!(decision.unwrap().status, Some(402));
+    }
+
+    // When the deposit finishes and Ready arrives afterward, the ticket stays
+    // unused and serves the next request cleanly.
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    assert!(!f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller",
+                "model",
+                Some("exchange-next"),
+                Some(1),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert!(f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
+}
+
+#[tokio::test]
+async fn cold_deposit_covered_by_deposit_and_confirmed_by_sweep_is_billed() {
+    let f = Fixture::new();
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    f.seller
+        .channel(
+            "buyer",
+            Message::Hello {
+                version: 1,
+                models: vec!["model".into()],
+            },
+        )
+        .await
+        .unwrap();
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission { ref terms, .. } = admission else {
+        panic!("expected cold admission");
+    };
+    let id = terms.id.clone();
+    let deposit_msat = terms.deposit_msat;
+    assert!(deposit_msat > 0);
+    // Buyer pays deposit, but seller confirms via background sweep instead of Paid.
+    let _paid = f.buyer.channel("seller", admission).await.unwrap();
+    let sweep = f.seller.refresh_receipts().await.unwrap();
+    assert!(
+        matches!(&sweep[..], [(peer, Message::Ready { id: ready })] if peer == "buyer" && ready == &id)
+    );
+    for (_, msg) in sweep {
+        f.buyer.channel("seller", msg).await.unwrap();
+    }
+    assert_eq!(
+        f.buyer
+            .buyer_wait(
+                "seller",
+                "model",
+                Some("x-cold"),
+                std::time::Duration::from_secs(1)
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    let ingress = gate("x-cold", "buyer");
+    assert_eq!(f.seller.gate(&ingress).unwrap().decision, Decision::Allow);
+    // Replenish quotes the next warm ticket while the cold request is in flight.
+    let (_, warm_replies) = f.seller.replenish(&ingress).await.unwrap().unwrap();
+    assert!(warm_replies.iter().any(
+        |m| matches!(m, Message::Admission { terms, invoice: None } if terms.deposit_msat == 0)
+    ));
+    // Small usage whose bill is completely covered by the 1,000 msat deposit.
+    let (peer, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "x-cold",
+            json!({"prompt_tokens": 10, "completion_tokens": 10}),
+        ))
+        .await
+        .unwrap()
+        .expect("cold deposit-bearing request must emit a settlement");
+    assert_eq!(peer, "buyer");
+    let Message::Settlement {
+        id: settled_id,
+        bill,
+    } = &settlement
+    else {
+        panic!("expected settlement");
+    };
+    assert_eq!(settled_id, &id);
+    assert!(bill.bill_msat < deposit_msat);
+    assert_eq!(bill.remaining_msat, 0);
+    assert!(bill.settled);
+    assert!(bill.invoice.is_none());
+    assert_eq!(
+        f.seller
+            .service
+            .ledger
+            .metered_settlement(&id)
+            .unwrap()
+            .status,
+        mesh_llm_payments::ledger::metered::MeteredStatus::Settled
+    );
+    f.buyer.channel("seller", settlement).await.unwrap();
+    assert_eq!(
+        f.buyer
+            .service
+            .ledger
+            .request_state(&id)
+            .unwrap()
+            .as_deref(),
+        Some("completed")
+    );
+}
+
+#[tokio::test]
+async fn payer_events_survive_dispatch_before_deposit_payment_returns() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission { ref terms, .. } = admission else {
+        panic!("expected cold admission");
+    };
+    let id = terms.id.clone();
+
+    let (credited_tx, credited_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *f.network.pay_credited.lock().unwrap() = Some(credited_tx);
+    *f.network.hold_next_pay.lock().unwrap() = Some(release_rx);
+
+    let pay_task = f.buyer.channel("seller", admission);
+    let race_task = async {
+        // Wait until the seller's wallet has received the deposit while the
+        // buyer's pay_deposit call is still suspended.
+        credited_rx.await.unwrap();
+        let sweep = f.seller.refresh_receipts().await.unwrap();
+        assert!(matches!(
+            &sweep[..],
+            [(peer, Message::Ready { id: ready })] if peer == "buyer" && ready == &id
+        ));
+        for (_, msg) in sweep {
+            f.buyer.channel("seller", msg).await.unwrap();
+        }
+        // Buyer dispatches before pay_deposit returns and calls payer_admitted.
+        assert_eq!(
+            f.buyer
+                .buyer_wait(
+                    "seller",
+                    "model",
+                    Some("exchange-race"),
+                    std::time::Duration::from_secs(1),
+                )
+                .await
+                .unwrap()
+                .decision,
+            Decision::Abstain
+        );
+        // Now allow pay_deposit to return.
+        release_tx.send(()).unwrap();
+    };
+    let (paid, ()) = tokio::join!(pay_task, race_task);
+    paid.unwrap();
+
+    // Serve and settle the exchange so all six payer lifecycle events emit.
+    assert_eq!(
+        f.seller.gate(&gate("seller-ex", "buyer")).unwrap().decision,
+        Decision::Allow
+    );
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "seller-ex",
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    f.buyer.channel("seller", settlement).await.unwrap();
+
+    let emitted: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(
+        emitted.iter().map(|e| e.phase).collect::<Vec<_>>(),
+        vec![
+            "terms_accepted",
+            "input_invoice_issued",
+            "input_settlement_observed",
+            "output_invoice_issued",
+            "output_settlement_observed",
+            "final_accounted",
+            "billed_usage",
+        ]
+    );
+    assert!(emitted.iter().all(|e| e.exchange_id == "exchange-race"));
+}
+
+#[tokio::test]
+async fn seller_keeps_active_deposit_admission_across_price_change() {
+    let mut f = Fixture::new();
+    let high = Pricing {
+        input_msat_per_million: 50_000_000,
+        output_msat_per_million: 50_000_000,
+        cache_discount_percent: 0,
+    };
+    let low = Pricing {
+        input_msat_per_million: 400_000,
+        output_msat_per_million: 400_000,
+        cache_discount_percent: 0,
+    };
+    f.buyer.buying.insert(
+        "model".into(),
+        Pricing {
+            input_msat_per_million: 500_000,
+            output_msat_per_million: 500_000,
+            cache_discount_percent: 0,
+        },
+    );
+
+    // Cold deposit invoice still within expiry+grace: even after the seller
+    // lowers its price, the old admission stays until expiry+grace confirms no
+    // deposit is in flight.
+    f.seller
+        .service
+        .ledger
+        .set_pricing("model", Some(&high))
+        .unwrap();
+    let active_quote = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: active_terms,
+        ..
+    } = &active_quote
+    else {
+        panic!("expected cold admission");
+    };
+    let active_id = active_terms.id.clone();
+    assert_eq!(active_terms.pricing, high);
+    assert!(f.buyer.channel("seller", active_quote).await.is_err());
+
+    f.seller
+        .service
+        .ledger
+        .set_pricing("model", Some(&low))
+        .unwrap();
+    let while_active = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: still_active,
+        ..
+    } = while_active
+    else {
+        panic!("expected admission");
+    };
+    assert_eq!(
+        still_active.id, active_id,
+        "unexpired deposit admission must not be replaced while deposit may be in flight"
+    );
+
+    // Even after a deposit invoice is marked `forgiven`, if a late payment
+    // receipt is recorded before abandonment, `abandon_unpayable_metered`
+    // refuses to abandon the request.
+    let deposit_invoice = f
+        .seller
+        .service
+        .ledger
+        .metered_invoice(
+            &active_id,
+            mesh_llm_payments::ledger::metered_invoices::MeteredInvoiceKind::Deposit,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        f.seller
+            .service
+            .ledger
+            .retire_expired_metered_deposit(&deposit_invoice.invoice.payment_hash)
+            .unwrap()
+    );
+    f.seller
+        .service
+        .ledger
+        .mark_metered_received(&deposit_invoice.invoice.payment_hash)
+        .unwrap();
+    assert!(
+        !f.seller
+            .service
+            .ledger
+            .abandon_unpayable_metered(&active_id)
+            .unwrap(),
+        "late deposit receipt must prevent abandoning the admission"
+    );
+    assert!(
+        f.seller
+            .service
+            .ledger
+            .metered_is_admitted(&active_id)
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn seller_replaces_stale_unpaid_admission_after_price_change_when_safe() {
+    let high = Pricing {
+        input_msat_per_million: 50_000_000,
+        output_msat_per_million: 50_000_000,
+        cache_discount_percent: 0,
+    };
+    let low = Pricing {
+        input_msat_per_million: 400_000,
+        output_msat_per_million: 400_000,
+        cache_discount_percent: 0,
+    };
+
+    // 1. Cold deposit invoice past expiry+grace: if wallet lookup fails, fail
+    //    closed and keep the old admission; once wallet confirms unpaid, retire
+    //    the stale quote and return a fresh admission at `low`.
+    let mut f2 = Fixture::new();
+    f2.buyer.buying.insert(
+        "model".into(),
+        Pricing {
+            input_msat_per_million: 500_000,
+            output_msat_per_million: 500_000,
+            cache_discount_percent: 0,
+        },
+    );
+    f2.seller
+        .service
+        .ledger
+        .set_pricing("model", Some(&high))
+        .unwrap();
+    f2.network.expire_next_invoice.store(true, Ordering::SeqCst);
+    let stale_quote = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: stale_terms, ..
+    } = &stale_quote
+    else {
+        panic!("expected cold admission");
+    };
+    let stale_id = stale_terms.id.clone();
+    assert_eq!(stale_terms.pricing, high);
+    assert!(f2.buyer.channel("seller", stale_quote).await.is_err());
+
+    f2.seller
+        .service
+        .ledger
+        .set_pricing("model", Some(&low))
+        .unwrap();
+    f2.network.fail_next_lookup.store(true, Ordering::SeqCst);
+    let fail_closed = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: kept_on_err, ..
+    } = fail_closed
+    else {
+        panic!("expected kept admission when wallet lookup fails");
+    };
+    assert_eq!(
+        kept_on_err.id, stale_id,
+        "wallet lookup error must fail closed and keep the existing admission"
+    );
+    // An immediate repeat Quote within the recover cooldown must not trigger a
+    // second wallet lookup (prevents Quote-flood wallet DoS).
+    let lookups_before_spam: usize = f2.network.lookups.lock().unwrap().values().sum();
+    let paced = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(matches!(&paced, Message::Admission { terms, .. } if terms.id == stale_id));
+    let lookups_after_spam: usize = f2.network.lookups.lock().unwrap().values().sum();
+    assert_eq!(
+        lookups_after_spam, lookups_before_spam,
+        "repeated Quote during cooldown must not flood seller wallet lookups"
+    );
+    // Clear the cooldown tracker to simulate cooldown expiry, then verify the
+    // next Quote confirms unpaid and replaces the stale admission at `low`.
+    f2.seller.recover_last.lock_unpoisoned().remove(&stale_id);
+
+    let refreshed = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: ref fresh_terms,
+        ..
+    } = refreshed
+    else {
+        panic!("expected fresh admission");
+    };
+    let fresh_id = fresh_terms.id.clone();
+    assert_ne!(fresh_id, stale_id);
+    assert_eq!(fresh_terms.pricing, low);
+    // Buyer reconnect clears refusal cache and accepts the new lower-priced admission.
+    f2.buyer.peer_down("seller");
+    f2.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let paid = f2.buyer.channel("seller", refreshed).await.unwrap();
+    assert!(matches!(&paid[..], [Message::Paid { id }] if id == &fresh_id));
+
+    // 3. A paid (ready) ticket is NEVER replaced when pricing changes.
+    let ready = f2
+        .seller
+        .channel("buyer", paid.into_iter().next().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(&ready[..], [Message::Ready { id }] if id == &fresh_id));
+    let paid_id = fresh_id;
+    f2.seller
+        .service
+        .ledger
+        .set_pricing("model", Some(&high))
+        .unwrap();
+    let kept = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: kept_terms, ..
+    } = kept
+    else {
+        panic!("expected kept admission");
+    };
+    assert_eq!(kept_terms.id, paid_id);
+    assert_eq!(kept_terms.pricing, low);
+
+    // 4. Warm (zero-deposit) unpaid admission: no deposit can be in flight, so
+    //    lowering the price replaces it immediately on the next Quote.
+    assert_eq!(
+        f2.seller
+            .gate(&gate("warm-prep", "buyer"))
+            .unwrap()
+            .decision,
+        Decision::Allow
+    );
+    // Seller is now trusted for "buyer" and has no outstanding ticket.
+    let warm_high = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: warm_high_terms,
+        invoice: warm_inv,
+    } = &warm_high
+    else {
+        panic!("expected warm admission");
+    };
+    assert_eq!(warm_high_terms.deposit_msat, 0);
+    assert!(warm_inv.is_none());
+    let warm_high_id = warm_high_terms.id.clone();
+    assert!(f2.buyer.channel("seller", warm_high).await.is_err());
+
+    f2.seller
+        .service
+        .ledger
+        .set_pricing("model", Some(&low))
+        .unwrap();
+    let warm_low = f2
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: ref warm_low_terms,
+        invoice: None,
+    } = warm_low
+    else {
+        panic!("expected warm fresh admission");
+    };
+    let warm_low_id = warm_low_terms.id.clone();
+    assert_ne!(warm_low_id, warm_high_id);
+    assert_eq!(warm_low_terms.pricing, low);
+    f2.buyer.peer_down("seller");
+    f2.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let warm_paid = f2.buyer.channel("seller", warm_low).await.unwrap();
+    assert!(matches!(&warm_paid[..], [Message::Paid { id }] if id == &warm_low_id));
+}
+
+#[tokio::test]
+async fn payer_lifecycle_events_distinguish_same_model_failover_attempts() {
+    let mut f = Fixture::new();
+    let seller_b_dir = tempfile::tempdir().unwrap();
+    let seller_b_service = Arc::new(
+        PaymentService::with_provider(
+            seller_b_dir.path(),
+            Arc::new(Wallet(f.network.clone(), true)),
+        )
+        .unwrap(),
+    );
+    seller_b_service
+        .ledger
+        .set_pricing("model", Some(&price()))
+        .unwrap();
+    let seller_b = Engine::new(seller_b_service, "706179", 0, seller_b_dir.path()).unwrap();
+    f.buyer.buy_peers.insert("seller-b".into());
+    f.buyer.ask("seller-b", "model");
+
+    let mut events = f.buyer.lifecycle.capture();
+
+    // Prepare tickets on both seller (attempt 1) and seller-b (attempt 2).
+    let id_a = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id_a.clone() })
+        .await
+        .unwrap();
+
+    let adm_b = seller_b
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission {
+        terms: ref terms_b, ..
+    } = adm_b
+    else {
+        panic!("expected admission from seller-b");
+    };
+    let id_b = terms_b.id.clone();
+    let paid_b = f.buyer.channel("seller-b", adm_b).await.unwrap().remove(0);
+    seller_b.channel("buyer", paid_b).await.unwrap();
+    f.buyer
+        .channel("seller-b", Message::Ready { id: id_b.clone() })
+        .await
+        .unwrap();
+
+    // Both failover attempts share one exchange_id from the host.
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller",
+                "model",
+                Some("failover-exchange"),
+                Some(1),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    // Attempt 1 fails on seller (no usage -> abandoned), host fails over to attempt 2 on seller-b.
+    assert_eq!(
+        f.seller
+            .gate(&gate("seller-a-ex", "buyer"))
+            .unwrap()
+            .decision,
+        Decision::Allow
+    );
+    let (_, abandoned_a) = f
+        .seller
+        .terminal(&terminal("seller-a-ex", Value::Null))
+        .await
+        .unwrap()
+        .unwrap();
+    f.buyer.channel("seller", abandoned_a).await.unwrap();
+
+    assert_eq!(
+        f.buyer
+            .buyer_wait_attempt(
+                "seller-b",
+                "model",
+                Some("failover-exchange"),
+                Some(2),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert_eq!(
+        seller_b
+            .gate(&gate("seller-b-ex", "buyer"))
+            .unwrap()
+            .decision,
+        Decision::Allow
+    );
+    let (_, settlement_b) = seller_b
+        .terminal(&terminal(
+            "seller-b-ex",
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    f.buyer.channel("seller-b", settlement_b).await.unwrap();
+
+    let emitted: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(emitted.iter().all(|e| e.exchange_id == "failover-exchange"));
+    let leg_a: Vec<_> = emitted
+        .iter()
+        .filter(|e| e.target_peer_id.as_deref() == Some("seller"))
+        .collect();
+    let leg_b: Vec<_> = emitted
+        .iter()
+        .filter(|e| e.target_peer_id.as_deref() == Some("seller-b"))
+        .collect();
+    assert_eq!(
+        leg_a.len(),
+        3,
+        "attempt 1 emitted terms + deposit invoice/settlement"
+    );
+    assert!(leg_a.iter().all(|e| e.attempt == Some(1)));
+    assert_eq!(
+        leg_b.len(),
+        7,
+        "attempt 2 emitted full deposit + final settlement + billed_usage"
+    );
+    assert!(leg_b.iter().all(|e| e.attempt == Some(2)));
+}
+
+/// A bill the deposit covers has no final invoice and still states its usage.
+#[tokio::test]
+async fn a_deposit_covered_bill_publishes_its_billed_usage() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id })
+        .await
+        .unwrap();
+    f.buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            Some("buyer-exchange"),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    f.seller.gate(&gate("x", "buyer")).unwrap();
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "x",
+            json!({"prompt_tokens": 1, "completion_tokens": 0}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let Message::Settlement { bill, .. } = &settlement else {
+        panic!("expected a settlement: {settlement:?}");
+    };
+    assert!(bill.invoice.is_none(), "covered by the deposit");
+    f.buyer.channel("seller", settlement).await.unwrap();
+    let published: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let billed: Vec<_> = published
+        .iter()
+        .filter(|e| e.phase == "billed_usage")
+        .collect();
+    assert_eq!(billed.len(), 1);
+    assert_eq!(
+        (
+            billed[0].prompt_tokens,
+            billed[0].completion_tokens,
+            billed[0].cached_tokens
+        ),
+        (Some(1), Some(0), None)
+    );
+    assert!(published.iter().all(|e| e.phase != "output_invoice_issued"));
+}
+
+fn audited_selected(exchange: &str, peer: &str, attempt: u64, attempt_id: Option<&str>) -> Value {
+    let mut event = json!({
+        "phase": "backend_selected",
+        "exchange_id": exchange,
+        "target_peer_id": peer,
+        "model": "model",
+        "attempt": attempt,
+        "receipt_audit": "pending",
+    });
+    if let Some(id) = attempt_id {
+        event["receipt_audit_attempt_id"] = json!(id);
+    }
+    event
+}
+
+fn audited_finished(
+    exchange: &str,
+    peer: &str,
+    attempt_id: Option<&str>,
+    verdict: Option<&str>,
+) -> Value {
+    let mut event = json!({
+        "phase": "exchange_finished",
+        "ingress_observation_point": "gateway_ingress",
+        "exchange_id": exchange,
+        "target_peer_id": peer,
+    });
+    if let Some(id) = attempt_id {
+        event["receipt_audit_attempt_id"] = json!(id);
+    }
+    if let Some(status) = verdict {
+        event["receipt_audit"] = json!(status);
+    }
+    event
+}
+
+async fn run_audited_turn(
+    f: &Fixture,
+    exchange: &str,
+    attempt_id: &str,
+    verdict: Option<&str>,
+    settlement_first: bool,
+) -> (String, bool) {
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    let selected = audited_selected(exchange, "seller", 1, Some(attempt_id));
+    assert_eq!(
+        f.buyer
+            .buyer_wait_for_event(
+                "seller",
+                "model",
+                &selected,
+                std::time::Duration::from_secs(1)
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert_eq!(
+        f.seller.gate(&gate(exchange, "buyer")).unwrap().decision,
+        Decision::Allow
+    );
+    let unpaid_before = f
+        .seller
+        .service
+        .ledger
+        .metered_unpaid_finals("buyer")
+        .unwrap();
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            exchange,
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let finished = audited_finished(exchange, "seller", Some(attempt_id), verdict);
+
+    let paid_msg = if settlement_first {
+        // Seller settles before the host's audit verdict arrives: buyer must
+        // park the bill without paying yet.
+        let replies = f.buyer.channel("seller", settlement).await.unwrap();
+        assert!(replies.is_empty(), "must not pay while audit is pending");
+        assert_eq!(
+            f.seller
+                .service
+                .ledger
+                .metered_unpaid_finals("buyer")
+                .unwrap(),
+            unpaid_before + 1
+        );
+        f.buyer
+            .terminal(&finished)
+            .await
+            .unwrap()
+            .map(|(_, msg)| msg)
+    } else {
+        assert!(f.buyer.terminal(&finished).await.unwrap().is_none());
+        f.buyer
+            .channel("seller", settlement)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+    };
+
+    let paid = if let Some(msg) = paid_msg {
+        assert!(matches!(&msg, Message::Paid { id: paid_id } if paid_id == &id));
+        f.seller.channel("buyer", msg).await.unwrap();
+        true
+    } else {
+        false
+    };
+    (id, paid)
+}
+
+#[tokio::test]
+async fn receipt_audit_verdicts_gate_final_payment_for_both_event_orderings() {
+    let f = Fixture::new();
+    let cases = [
+        (Some("passed"), true),
+        (Some("not_drawn"), true),
+        (Some("not_audited"), false),
+        (Some("unverified"), false),
+        (Some("failed"), false),
+        (None, false),
+        (Some("future_unknown_status"), false),
+    ];
+    for settlement_first in [true, false] {
+        for (idx, (verdict, expect_paid)) in cases.iter().enumerate() {
+            let exchange = format!("ex-{settlement_first}-{idx}");
+            let attempt_id = format!("aid-{settlement_first}-{idx}");
+            let (id, paid) =
+                run_audited_turn(&f, &exchange, &attempt_id, *verdict, settlement_first).await;
+            assert_eq!(
+                paid, *expect_paid,
+                "verdict={verdict:?} settlement_first={settlement_first}"
+            );
+            let unpaid_finals = f
+                .seller
+                .service
+                .ledger
+                .metered_unpaid_finals("buyer")
+                .unwrap();
+            assert_eq!(unpaid_finals, u64::from(!*expect_paid));
+            assert_eq!(
+                f.buyer.service.ledger.metered_audit_gate(&id).unwrap(),
+                Some(if *expect_paid {
+                    mesh_llm_payments::ledger::AuditGate::Allowed
+                } else {
+                    mesh_llm_payments::ledger::AuditGate::Withheld
+                })
+            );
+            // Withheld turns close locally and stop generating Recover traffic.
+            assert!(f.buyer.reconcile_buyer_tick().await.unwrap().is_empty());
+            if !*expect_paid {
+                f.seller.service.ledger.unblock_peer("buyer").unwrap();
+            }
+        }
+    }
+
+    // Turns without `receipt_audit: "pending"` remain completely unchanged.
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    let plain = json!({
+        "phase": "backend_selected",
+        "exchange_id": "ex-plain",
+        "target_peer_id": "seller",
+        "model": "model",
+        "attempt": 1,
+    });
+    assert_eq!(
+        f.buyer
+            .buyer_wait_for_event("seller", "model", &plain, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert_eq!(
+        f.buyer.service.ledger.metered_audit_gate(&id).unwrap(),
+        None
+    );
+    assert_eq!(
+        f.seller.gate(&gate("ex-plain", "buyer")).unwrap().decision,
+        Decision::Allow
+    );
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "ex-plain",
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let paid = f.buyer.channel("seller", settlement).await.unwrap();
+    assert!(matches!(&paid[..], [Message::Paid { id: paid_id }] if paid_id == &id));
+}
+
+#[tokio::test]
+async fn receipt_audit_mismatch_and_failover_withhold_unmatched_attempts() {
+    let f = Fixture::new();
+    // 1. Wrong peer or wrong attempt_id on exchange_finished withholds payment.
+    for (idx, (bad_peer, bad_attempt)) in [
+        ("other-seller", Some("aid-1")),
+        ("seller", Some("aid-wrong")),
+        ("seller", None),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ex = format!("ex-mm-{idx}");
+        let id = f.prepare().await;
+        f.buyer
+            .channel("seller", Message::Ready { id: id.clone() })
+            .await
+            .unwrap();
+        let selected = audited_selected(&ex, "seller", 1, Some("aid-1"));
+        f.buyer
+            .buyer_wait_for_event(
+                "seller",
+                "model",
+                &selected,
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        f.seller.gate(&gate(&ex, "buyer")).unwrap();
+        let (_, settlement) = f
+            .seller
+            .terminal(&terminal(
+                &ex,
+                json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            f.buyer
+                .channel("seller", settlement)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let finished = audited_finished(&ex, bad_peer, *bad_attempt, Some("passed"));
+        assert!(f.buyer.terminal(&finished).await.unwrap().is_none());
+        assert_eq!(
+            f.buyer.service.ledger.metered_audit_gate(&id).unwrap(),
+            Some(mesh_llm_payments::ledger::AuditGate::Withheld)
+        );
+        assert_eq!(
+            f.seller
+                .service
+                .ledger
+                .metered_unpaid_finals("buyer")
+                .unwrap(),
+            1
+        );
+        f.seller.service.ledger.unblock_peer("buyer").unwrap();
+    }
+
+    // 2. Omitting receipt_audit_attempt_id when receipt_audit == "pending" fails closed.
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    let missing_id_sel = audited_selected("ex-no-aid", "seller", 1, None);
+    f.buyer
+        .buyer_wait_for_event(
+            "seller",
+            "model",
+            &missing_id_sel,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    f.seller.gate(&gate("ex-no-aid", "buyer")).unwrap();
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "ex-no-aid",
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        f.buyer
+            .channel("seller", settlement)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let finished = audited_finished("ex-no-aid", "seller", None, Some("passed"));
+    assert!(f.buyer.terminal(&finished).await.unwrap().is_none());
+    assert_eq!(
+        f.buyer.service.ledger.metered_audit_gate(&id).unwrap(),
+        Some(mesh_llm_payments::ledger::AuditGate::Withheld)
+    );
+    f.seller.service.ledger.unblock_peer("buyer").unwrap();
+
+    // 3. Failover sharing one exchange_id: attempt 1 ("aid-1") is withheld while
+    //    attempt 2 ("aid-2") matching exchange_finished is paid.
+    let id1 = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id1.clone() })
+        .await
+        .unwrap();
+    let sel1 = audited_selected("ex-failover", "seller", 1, Some("aid-1"));
+    f.buyer
+        .buyer_wait_for_event("seller", "model", &sel1, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    f.seller.gate(&gate("seller-leg-1", "buyer")).unwrap();
+    let (_, settle1) = f
+        .seller
+        .terminal(&terminal(
+            "seller-leg-1",
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f.buyer.channel("seller", settle1).await.unwrap().is_empty());
+
+    let id2 = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id2.clone() })
+        .await
+        .unwrap();
+    let sel2 = audited_selected("ex-failover", "seller", 2, Some("aid-2"));
+    f.buyer
+        .buyer_wait_for_event("seller", "model", &sel2, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    f.seller.gate(&gate("seller-leg-2", "buyer")).unwrap();
+    let (_, settle2) = f
+        .seller
+        .terminal(&terminal(
+            "seller-leg-2",
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f.buyer.channel("seller", settle2).await.unwrap().is_empty());
+
+    let finished = audited_finished("ex-failover", "seller", Some("aid-2"), Some("passed"));
+    let (peer, paid) = f.buyer.terminal(&finished).await.unwrap().unwrap();
+    assert_eq!(peer, "seller");
+    assert!(matches!(&paid, Message::Paid { id } if id == &id2));
+    assert_eq!(
+        f.buyer.service.ledger.metered_audit_gate(&id1).unwrap(),
+        Some(mesh_llm_payments::ledger::AuditGate::Withheld)
+    );
+    assert_eq!(
+        f.buyer.service.ledger.metered_audit_gate(&id2).unwrap(),
+        Some(mesh_llm_payments::ledger::AuditGate::Allowed)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn receipt_audit_withholds_after_expiry_or_restart_and_clears_on_reclaim() {
+    // 1. Verdict arriving after audit_gate_ttl expiry is withheld even if "passed".
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    let sel = audited_selected("ex-exp", "seller", 1, Some("aid-exp"));
+    f.buyer
+        .buyer_wait_for_event("seller", "model", &sel, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    f.seller.gate(&gate("ex-exp", "buyer")).unwrap();
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "ex-exp",
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        f.buyer
+            .channel("seller", settlement)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    tokio::time::advance(super::AUDIT_GATE_TTL + std::time::Duration::from_secs(1)).await;
+    let late = audited_finished("ex-exp", "seller", Some("aid-exp"), Some("passed"));
+    assert!(f.buyer.terminal(&late).await.unwrap().is_none());
+    assert_eq!(
+        f.buyer.service.ledger.metered_audit_gate(&id).unwrap(),
+        Some(mesh_llm_payments::ledger::AuditGate::Withheld)
+    );
+
+    // 2. Restart while audit is pending fails closed when seller sends Settlement.
+    let f2 = Fixture::new();
+    let id_restart = f2.prepare().await;
+    f2.buyer
+        .channel(
+            "seller",
+            Message::Ready {
+                id: id_restart.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let sel_restart = audited_selected("ex-restart", "seller", 1, Some("aid-restart"));
+    f2.buyer
+        .buyer_wait_for_event(
+            "seller",
+            "model",
+            &sel_restart,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    f2.seller.gate(&gate("ex-restart", "buyer")).unwrap();
+    let (_, settle_restart) = f2
+        .seller
+        .terminal(&terminal(
+            "ex-restart",
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    // Simulate plugin restart: drop the old buyer Engine to release the SQLite
+    // directory lock, then open a fresh Engine over the same state directory.
+    let Fixture {
+        buyer: old_buyer,
+        network: net2,
+        _buyer_dir: buyer_dir2,
+        ..
+    } = f2;
+    drop(old_buyer);
+    let restarted_service = Arc::new(
+        PaymentService::with_provider(buyer_dir2.path(), Arc::new(Wallet(net2, false))).unwrap(),
+    );
+    let restarted_buyer = Engine::new(restarted_service, "706179", 0, buyer_dir2.path()).unwrap();
+    assert!(
+        restarted_buyer
+            .channel("seller", settle_restart)
+            .await
+            .unwrap()
+            .is_empty(),
+        "restart with pending audit must fail closed and withhold final payment"
+    );
+    assert_eq!(
+        restarted_buyer
+            .service
+            .ledger
+            .metered_audit_gate(&id_restart)
+            .unwrap(),
+        Some(mesh_llm_payments::ledger::AuditGate::Withheld)
+    );
+
+    // 3. Reclaiming an unsent audited ticket clears the pending audit gate so a
+    //    subsequent non-audited request can use the ticket normally.
+    let f3 = Fixture::new();
+    let id_reclaim = f3.prepare().await;
+    f3.buyer
+        .channel(
+            "seller",
+            Message::Ready {
+                id: id_reclaim.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let sel_cutoff = audited_selected("ex-cutoff", "seller", 1, Some("aid-cutoff"));
+    f3.buyer
+        .buyer_wait_for_event(
+            "seller",
+            "model",
+            &sel_cutoff,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f3.buyer
+            .service
+            .ledger
+            .metered_audit_gate(&id_reclaim)
+            .unwrap(),
+        Some(mesh_llm_payments::ledger::AuditGate::Pending)
+    );
+    assert!(
+        f3.buyer
+            .terminal(&json!({
+                "phase": "exchange_finished",
+                "ingress_observation_point": "gateway_ingress",
+                "exchange_id": "ex-cutoff",
+                "required_admission_failure": true,
+                "admission_denied": false,
+                "status": 503,
+                "attempt_history": [{"exchange_id": "ex-cutoff", "attempt": 1}],
+            }))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        f3.buyer
+            .service
+            .ledger
+            .metered_audit_gate(&id_reclaim)
+            .unwrap(),
+        None,
+        "reclaimed ticket must clear its pending audit gate"
+    );
+    // Reuse the reclaimed ticket on a plain non-audited request and settle normally.
+    assert_eq!(
+        f3.buyer
+            .buyer_wait(
+                "seller",
+                "model",
+                Some("ex-reused"),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    f3.seller.gate(&gate("ex-reused", "buyer")).unwrap();
+    let (_, settle_reused) = f3
+        .seller
+        .terminal(&terminal(
+            "ex-reused",
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let paid = f3.buyer.channel("seller", settle_reused).await.unwrap();
+    assert!(matches!(&paid[..], [Message::Paid { id }] if id == &id_reclaim));
+}
+
+#[tokio::test]
+async fn seller_blocks_buyer_after_three_audit_withheld_final_invoices() {
+    let f = Fixture::new();
+    for (idx, verdict) in ["failed", "not_audited", "unverified"].iter().enumerate() {
+        let exchange = format!("ex-strike-{idx}");
+        let attempt_id = format!("aid-strike-{idx}");
+        let (_, paid) = run_audited_turn(&f, &exchange, &attempt_id, Some(verdict), true).await;
+        assert!(!paid);
+    }
+    assert_eq!(
+        f.seller
+            .service
+            .ledger
+            .metered_unpaid_finals("buyer")
+            .unwrap(),
+        mesh_llm_payments::ledger::metered::STRIKE_LIMIT
+    );
+    // Seller refuses the 4th quote once 3 audit-withheld finals accumulate.
+    let fourth = f.seller.channel("buyer", Message::Quote).await.unwrap();
+    assert!(
+        fourth.is_empty(),
+        "seller must block admission after STRIKE_LIMIT audit-withheld finals"
+    );
+    assert_eq!(
+        f.seller.gate(&gate("ex-fourth", "buyer")).unwrap().status,
         Some(402)
     );
 }

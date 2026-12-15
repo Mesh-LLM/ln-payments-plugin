@@ -76,29 +76,68 @@ jobs:
           if-no-files-found: error
           path: dist/pay-lightning-*-${{ matrix.target }}.${{ matrix.ext }}*
 
-  publish:
+  checksums:
+    name: Write SHA256SUMS
     needs: package
-    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Write SHA256SUMS
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 4 release targets, one archive each.
+          expected=4
+          (sha256sum ./*.tar.gz ./*.zip | sed 's#  \./#  #' | sort -k2 > SHA256SUMS)
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq "$expected"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          if-no-files-found: error
+          path: dist/SHA256SUMS
+
+  publish:
+    needs: [package, checksums]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify archives against SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum -c SHA256SUMS
+          sha256sum -c ./*.sha256
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS
       - name: Publish exact tested archives
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           cd dist
-          sha256sum -c ./*.sha256
           gh release create "$GITHUB_REF_NAME" --verify-tag \
             --title "pay-lightning $GITHUB_REF_NAME" \
             --notes 'pay-lightning plugin for mesh-llm. Pair with a wallet.v1 provider (lexe-wallet). See README for setup.' \
-            ./*.tar.gz ./*.zip ./*.sha256
+            ./*.tar.gz ./*.zip ./*.sha256 SHA256SUMS
 
   # Install what was just published by repository name, as users do.
   release-install:
