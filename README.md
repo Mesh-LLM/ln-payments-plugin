@@ -115,8 +115,8 @@ repository name over the network; CI runs it nightly and after each release, not
 To install a local package:
 
 ```sh
-mesh-llm plugins install --archive dist/pay-lightning-v0.1.2-<target>.tar.gz \
-    --name pay-lightning --version 0.1.2
+mesh-llm plugins install --archive dist/pay-lightning-v0.2.0-<target>.tar.gz \
+    --name pay-lightning --version 0.2.0
 ```
 
 | Crate | Purpose |
