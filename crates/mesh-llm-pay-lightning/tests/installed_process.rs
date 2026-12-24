@@ -190,6 +190,7 @@ async fn a_restarted_plugin_tells_the_buyer_on_the_channel() {
     .await
     .unwrap();
     assert_eq!(message.target_peer_id, "buyer");
+    assert_eq!(message.channel, "pay.ln.v1");
     let body: serde_json::Value = serde_json::from_slice(&message.body).unwrap();
     assert_eq!(
         body,
