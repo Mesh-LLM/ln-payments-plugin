@@ -6993,6 +6993,19 @@ impl crate::runtime::QuoteChannel for Sent {
     }
 }
 
+#[tokio::test]
+async fn an_ended_request_leaves_a_ready_ticket_to_the_next() {
+    let f = Fixture::new();
+    let first = selected(&f, "first", "q1");
+    let second = selected(&f, "second", "q2");
+    // The refusal lands first; a ticket is paid afterwards.
+    f.buyer.refused_requests.lock_unpoisoned().set("first", ());
+    ready_ticket(&f).await;
+    assert_eq!(wait_for(&f, &first, "q1", 1000).await.0, Decision::Deny);
+    let (decision, _) = wait_for(&f, &second, "q2", 1000).await;
+    assert_eq!(decision, Decision::Abstain);
+}
+
 #[tokio::test(start_paused = true)]
 async fn another_refused_deposit_leaves_the_request_waiting() {
     let f = Fixture::new();

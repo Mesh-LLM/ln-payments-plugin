@@ -2582,10 +2582,18 @@ impl Engine {
             }
             // An approver's refusal ends the host request: no ticket, even one a
             // later request paid for, is spent on it. A free seller still is.
-            let ended =
-                request.is_some_and(|r| self.refused_requests.lock_unpoisoned().get(r).is_some());
+            // The claim is made under the refusals' lock, so none can land
+            // between the check and the claim.
             let epoch = self.connected.epoch(peer);
-            if let Some(id) = (!ended).then(|| self.pop_ready_ticket(&key)).flatten() {
+            let (ended, claimed) = {
+                let refused = self.refused_requests.lock_unpoisoned();
+                let ended = request.is_some_and(|r| refused.get(r).is_some());
+                (
+                    ended,
+                    (!ended).then(|| self.pop_ready_ticket(&key)).flatten(),
+                )
+            };
+            if let Some(id) = claimed {
                 // The policy may have changed while this request waited for
                 // Ready: claim the ticket only if buying is still permitted.
                 if !self.buyer_enabled(peer).await && !self.paid_for(peer, &id).await {
