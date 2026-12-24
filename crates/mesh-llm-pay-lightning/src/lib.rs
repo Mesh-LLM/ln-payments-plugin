@@ -2580,8 +2580,12 @@ impl Engine {
                 self.report_refused_route(peer, model, exchange, attempt);
                 return Ok(payment_required());
             }
+            // An approver's refusal ends the host request: no ticket, even one a
+            // later request paid for, is spent on it. A free seller still is.
+            let ended =
+                request.is_some_and(|r| self.refused_requests.lock_unpoisoned().get(r).is_some());
             let epoch = self.connected.epoch(peer);
-            if let Some(id) = self.pop_ready_ticket(&key) {
+            if let Some(id) = (!ended).then(|| self.pop_ready_ticket(&key)).flatten() {
                 // The policy may have changed while this request waited for
                 // Ready: claim the ticket only if buying is still permitted.
                 if !self.buyer_enabled(peer).await && !self.paid_for(peer, &id).await {
@@ -2666,9 +2670,7 @@ impl Engine {
             {
                 return Ok(OpenAiExchangeDecision::default());
             }
-            // Only a ticket already paid or a free seller can still serve a
-            // request whose deposit an approver refused.
-            if request.is_some_and(|r| self.refused_requests.lock_unpoisoned().get(r).is_some()) {
+            if ended {
                 return Ok(payment_required());
             }
             let probing_unknown =

@@ -6964,14 +6964,33 @@ async fn an_approval_refused_deposit_ends_only_its_host_request() {
     // and ends at once.
     let mut retry = gate("another-exchange", "buyer");
     retry["request_id"] = json!("first");
-    assert!(f.buyer.approval_ended(&retry));
-    let (decision, waited) = wait_for(&f, &retry, "q3", 1000).await;
-    assert_eq!(decision, Decision::Deny);
-    assert!(waited < limit);
+    retry["target_peer_id"] = json!("seller");
+    retry["model"] = json!("model");
+    assert_eq!(hook_quotes(&f, retry).await, (Decision::Deny, false));
     // The next request quotes the seller again.
-    assert!(!f.buyer.approval_ended(&second));
-    let again = f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
-    assert!(again.iter().any(|m| matches!(m, Message::Quote)));
+    let mut next = gate("third-exchange", "buyer");
+    next["request_id"] = json!("third");
+    assert!(hook_quotes(&f, next).await.1);
+}
+
+/// The buyer hook's decision for `event`, and whether it sent a quote.
+async fn hook_quotes(f: &Fixture, event: Value) -> (Decision, bool) {
+    let mut channel = Sent(vec![]);
+    let decision = crate::runtime::buyer_dispatch(&f.buyer, "seller", &event, &mut channel)
+        .await
+        .unwrap()
+        .decision;
+    let quoted = channel.0.iter().any(|m| matches!(m, Message::Quote));
+    (decision, quoted)
+}
+
+/// Records what the buyer sends; nothing answers.
+struct Sent(Vec<Message>);
+impl crate::runtime::QuoteChannel for Sent {
+    async fn send_quote(&mut self, _: &str, message: &Message, _: &str) -> Result<()> {
+        self.0.push(message_copy(message));
+        Ok(())
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -7002,15 +7021,24 @@ async fn a_refused_final_is_not_submitted_again() {
     let Message::Settlement { id: _, bill } = &settlement else {
         panic!("not bill")
     };
+    let invoice = bill.invoice.clone().unwrap().payment_hash;
     let replay = Message::Settlement {
         id: id.clone(),
         bill: bill.clone(),
     };
     *f.network.refuse_next_pay.lock().unwrap() = Some(true);
+    let paid = || f.network.pay_ids.lock().unwrap().len();
+    let deposits = paid();
+    let state = || {
+        let ledger = &f.buyer.service.ledger;
+        ledger.request_charge_state(&id, 1, &invoice).unwrap()
+    };
     assert!(f.buyer.channel("seller", settlement).await.is_err());
-    let asked = f.network.pay_ids.lock().unwrap().len();
+    assert_eq!(state().as_deref(), Some("failed"));
+    assert_eq!(paid(), deposits + 1);
     let _ = f.buyer.channel("seller", replay).await;
-    assert_eq!(f.network.pay_ids.lock().unwrap().len(), asked);
+    assert_eq!(paid(), deposits + 1);
+    assert_eq!(state().as_deref(), Some("failed"));
     assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
 }
 

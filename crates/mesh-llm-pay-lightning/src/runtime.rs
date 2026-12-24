@@ -517,7 +517,6 @@ pub(crate) async fn buyer_dispatch(
     // Names this request's quote: the seller echoes it on its replies, so a
     // refusal reaches only the request it answers.
     let quote = uuid::Uuid::new_v4().to_string();
-    engine.quote_sent(peer, &quote, model, event);
     tokio::time::timeout_at(until, async {
         let messages = if engine.approval_ended(event) {
             vec![]
@@ -525,6 +524,10 @@ pub(crate) async fn buyer_dispatch(
             engine.peer_up_for(peer, Some(model)).await?
         };
         for message in messages {
+            // Only a quote that leaves can be answered.
+            if matches!(message, super::Message::Quote) {
+                engine.quote_sent(peer, &quote, model, event);
+            }
             if let Err(error) = context.send_quote(peer, &message, &quote).await {
                 engine.peer_down(peer);
                 return Err(error);
