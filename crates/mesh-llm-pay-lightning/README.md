@@ -141,7 +141,7 @@ transport ambiguity remains uncertain. Long-poll observations can be reissued
 after the host's binding deadline; that does not retry a payment. One outstanding
 ticket per buyer/model is supported; restart abandons interrupted work and drops
 unconsumed tickets rather than replaying inference. A restarted seller tells each
-buyer which paid, unused tickets it dropped, so the buyer asks for a new quote;
+buyer which unused tickets it dropped, so the buyer asks for a new quote;
 a buyer that misses this spends one request on the dead ticket. The deposit is
 not refunded.
 

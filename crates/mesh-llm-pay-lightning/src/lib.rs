@@ -648,10 +648,8 @@ impl Engine {
             buy_peers: BTreeSet::new(),
         })
     }
-    /// Open the configured wallet during plugin startup, for either role. The
-    /// service caches the provider, so concurrent admission uses the same open.
-    /// Seller: what to tell each buyer whose paid ticket this start dropped, so
-    /// it does not spend a request on one.
+    /// Seller: what to tell each buyer whose unused ticket this start dropped,
+    /// so it does not spend a request on one. Empties the list.
     pub fn dropped_tickets(&self) -> Vec<(String, Message)> {
         self.tickets
             .take_dropped()
@@ -660,6 +658,8 @@ impl Engine {
             .collect()
     }
 
+    /// Open the configured wallet during plugin startup, for either role. The
+    /// service caches the provider, so concurrent admission uses the same open.
     pub async fn start(&self) -> Result<()> {
         self.service
             .wallet()

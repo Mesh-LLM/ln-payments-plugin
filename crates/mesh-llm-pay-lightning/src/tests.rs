@@ -7124,7 +7124,7 @@ impl crate::runtime::QuoteChannel for Announced {
 }
 
 #[tokio::test]
-async fn a_restarted_seller_names_only_the_paid_unused_tickets_it_dropped() {
+async fn a_restarted_seller_names_the_unused_tickets_it_dropped() {
     let f = Fixture::new();
     let tickets = &f.seller.tickets;
     tickets.insert("spent", "buyer", "model").unwrap();
@@ -7135,10 +7135,16 @@ async fn a_restarted_seller_names_only_the_paid_unused_tickets_it_dropped() {
     tickets.insert("unpaid", "buyer", "model").unwrap();
 
     let seller = restarted(f.seller, f._seller_dir.path(), &f.network);
-    let dropped = seller.dropped_tickets();
-    assert!(
-        matches!(&dropped[..], [(peer, Message::Abandoned { id })] if peer == "buyer" && id == "paid")
-    );
+    let named: Vec<_> = seller
+        .dropped_tickets()
+        .into_iter()
+        .map(|(peer, message)| match message {
+            Message::Abandoned { id } => (peer, id),
+            _ => panic!("not an abandonment"),
+        })
+        .collect();
+    let unused = ["paid", "unpaid"].map(|id| ("buyer".to_owned(), id.to_owned()));
+    assert_eq!(named, unused);
     assert!(seller.dropped_tickets().is_empty(), "told once");
 }
 

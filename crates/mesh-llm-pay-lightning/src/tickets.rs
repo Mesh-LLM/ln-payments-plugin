@@ -14,18 +14,18 @@ impl Tickets {
         let db = Connection::open(directory.join("plugin-tickets.sqlite"))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY, peer TEXT NOT NULL, model TEXT NOT NULL, ready INTEGER NOT NULL DEFAULT 0, exchange TEXT UNIQUE, admission TEXT);")?;
-        // Their buyers still hold the paid, unused ones: keep who to tell.
+        // Their buyers may still hold them: keep who to tell. Not only the ready
+        // ones: a deposit can be on record before its ticket is marked ready.
         let dropped = db
-            .prepare(
-                "SELECT peer,id FROM tickets WHERE ready=1 AND exchange IS NULL ORDER BY rowid",
-            )?
+            .prepare("SELECT peer,id FROM tickets WHERE exchange IS NULL ORDER BY rowid")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
         // PaymentService abandons all admitted work at restart. Never revive its tickets.
         db.execute("DELETE FROM tickets WHERE exchange IS NULL", [])?;
         Ok(Self(Mutex::new(db), Mutex::new(dropped)))
     }
-    /// The `(peer, id)` of each paid, unused ticket this start dropped, once.
+    /// The `(peer, id)` of each unused ticket this start dropped. A second call
+    /// returns nothing.
     pub fn take_dropped(&self) -> Vec<(String, String)> {
         std::mem::take(
             &mut *self

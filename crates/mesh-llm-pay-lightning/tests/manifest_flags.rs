@@ -6,6 +6,7 @@ use std::process::Command;
 fn both_manifest_flags_print_the_same_manifest() {
     for binary in [
         env!("CARGO_BIN_EXE_pay-lightning"),
+        #[cfg(feature = "offline-mock")]
         env!("CARGO_BIN_EXE_pay-lightning-mock"),
     ] {
         let print = |flag: &str| {
