@@ -47,13 +47,18 @@ name = "wallet"
 provider = "lexe-wallet"
 profile = "default"
 setup_operation = "wallet_open"
-setup_input_json = '{"directory":"/absolute/existing/wallet-state"}'
+setup_input_json = '{}'
+setup_directory = true
 operations = ["wallet_balance", "wallet_transactions", "wallet_create_invoice", "wallet_pay", "wallet_lookup", "wallet_wait_for_payment", "wallet_wait_for_arrival", "wallet_onchain_address", "wallet_pay_onchain"]
 ```
 
-A named binding exclusively selects one provider and fixes the open payload; the
-utility then cannot supply an open directory. The host alone launches and
-supervises the wallet; killing the utility does not kill that wallet.
+A named binding exclusively selects one provider. With `setup_directory = true`
+the utility supplies the base directory, `<data_dir>/wallets`, and the host
+creates and passes on `<data_dir>/wallets/<provider>`. Keep it: without it the
+host refuses the utility's setup call. The `allow_wallet_provisioning = false`
+above also needs a ledger that already pins this wallet (see below). The host
+alone launches and supervises the wallet; killing the utility does not kill that
+wallet.
 
 `config_path` points to a separate payment JSON file:
 
@@ -135,7 +140,10 @@ A request known not to have been dispatched is classified as not submitted;
 transport ambiguity remains uncertain. Long-poll observations can be reissued
 after the host's binding deadline; that does not retry a payment. One outstanding
 ticket per buyer/model is supported; restart abandons interrupted work and drops
-unconsumed tickets rather than replaying inference.
+unconsumed tickets rather than replaying inference. A restarted seller tells each
+buyer which paid, unused tickets it dropped, so the buyer asks for a new quote;
+a buyer that misses this spends one request on the dead ticket. The deposit is
+not refunded.
 
 ### Operator approval of payments
 
