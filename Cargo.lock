@@ -1673,12 +1673,12 @@ dependencies = [
 [[package]]
 name = "mesh-llm-build-info"
 version = "0.81.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=e134608e#e134608e0c8539bf4a5ff25469803df8202fb803"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=0144caa8#0144caa87388b04ed0790dbd3382164d429beb68"
 
 [[package]]
 name = "mesh-llm-events"
 version = "0.81.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=e134608e#e134608e0c8539bf4a5ff25469803df8202fb803"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=0144caa8#0144caa87388b04ed0790dbd3382164d429beb68"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1758,7 +1758,7 @@ dependencies = [
 [[package]]
 name = "mesh-llm-plugin"
 version = "0.81.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=e134608e#e134608e0c8539bf4a5ff25469803df8202fb803"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=0144caa8#0144caa87388b04ed0790dbd3382164d429beb68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1778,7 +1778,7 @@ dependencies = [
 [[package]]
 name = "mesh-llm-plugin-config"
 version = "0.81.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=e134608e#e134608e0c8539bf4a5ff25469803df8202fb803"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=0144caa8#0144caa87388b04ed0790dbd3382164d429beb68"
 dependencies = [
  "serde",
  "toml",
@@ -1787,7 +1787,7 @@ dependencies = [
 [[package]]
 name = "mesh-llm-plugin-manager"
 version = "0.81.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=e134608e#e134608e0c8539bf4a5ff25469803df8202fb803"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=0144caa8#0144caa87388b04ed0790dbd3382164d429beb68"
 dependencies = [
  "anyhow",
  "dirs",
@@ -1811,7 +1811,7 @@ dependencies = [
 [[package]]
 name = "mesh-llm-skills"
 version = "0.81.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=e134608e#e134608e0c8539bf4a5ff25469803df8202fb803"
+source = "git+https://github.com/Mesh-LLM/mesh-llm.git?rev=0144caa8#0144caa87388b04ed0790dbd3382164d429beb68"
 dependencies = [
  "anyhow",
  "dirs",
