@@ -346,8 +346,14 @@ async fn run_with_setup(
                             .channel_correlated(&message.source_peer_id, message_body, quote)
                             .await?
                         {
-                            send_correlated(&mut context, &message.source_peer_id, &reply, quote)
-                                .await?;
+                            send_reply(
+                                &engine,
+                                &mut context,
+                                &message.source_peer_id,
+                                &reply,
+                                quote,
+                            )
+                            .await?;
                         }
                         if let Some(id) = ready
                             && engine.vouch_once(&message.source_peer_id, &id)?
@@ -801,6 +807,22 @@ async fn dispatch_channel_work(
             Ok(())
         }
     }
+}
+
+/// Send one reply to a received message. A refused deposit's request is ended
+/// only after the seller has been told, or could not be.
+async fn send_reply(
+    engine: &Engine,
+    context: &mut PluginContext<'_>,
+    peer: &str,
+    reply: &Message,
+    quote: &str,
+) -> Result<()> {
+    let sent = send_correlated(context, peer, reply, quote).await;
+    if let Message::DepositFailed { id } = reply {
+        engine.deposit_failure_sent(id);
+    }
+    sent
 }
 
 async fn send(context: &mut PluginContext<'_>, peer: &str, message: &Message) -> Result<()> {

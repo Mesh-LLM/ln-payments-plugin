@@ -1239,6 +1239,15 @@ impl Lifecycle {
         )]);
     }
 
+    /// Payer: the exchange admission `id` was dispatched to, while it is live.
+    pub fn payer_exchange_id(&self, id: &str) -> Option<String> {
+        match lock_unpoisoned(&self.payer).active.get(id)? {
+            PayerState::Admitted(_) => None,
+            PayerState::EarlyDispatched { dispatch, .. } => Some(dispatch.exchange_id.clone()),
+            PayerState::Open { exchange, .. } => Some(exchange.exchange_id.clone()),
+        }
+    }
+
     /// Payer: `id` closed without usage; nothing more is observed.
     pub fn payer_abandoned(&self, id: &str) {
         let mut payer = lock_unpoisoned(&self.payer);

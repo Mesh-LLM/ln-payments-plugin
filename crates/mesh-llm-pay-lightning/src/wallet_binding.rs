@@ -1,8 +1,10 @@
 //! Wallet semantics over an operator-fixed host binding; never replay payments.
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
+use mesh_llm_payments::payment_ids::{EXCHANGE_ID, REQUEST_ID};
 use mesh_llm_plugin::{
     PluginContext,
+    operation_approval::{self, BoundOperationRequestV2},
     operation_binding::{self, BoundOperationRequest, BoundOperationResponse},
 };
 use mesh_llm_wallet::{
@@ -36,12 +38,19 @@ impl WalletFactory for BoundWalletFactory {
     }
 }
 
-/// One round trip to the host's operation-binding method.
+/// The host's operation-binding methods.
 #[async_trait]
 trait BindingTransport: Send + Sync {
     async fn bound_operation(
         &self,
         request: BoundOperationRequest,
+    ) -> Result<BoundOperationResponse>;
+    /// Whether the host asks approvers, and so accepts the call that names the
+    /// request an operation is for.
+    fn takes_payment_ids(&self) -> bool;
+    async fn bound_operation_v2(
+        &self,
+        request: BoundOperationRequestV2,
     ) -> Result<BoundOperationResponse>;
 }
 
@@ -53,6 +62,51 @@ impl BindingTransport for PluginContext<'static> {
     ) -> Result<BoundOperationResponse> {
         self.request_host(operation_binding::METHOD, request).await
     }
+
+    fn takes_payment_ids(&self) -> bool {
+        self.host_supports(operation_approval::CAPABILITY)
+    }
+
+    async fn bound_operation_v2(
+        &self,
+        request: BoundOperationRequestV2,
+    ) -> Result<BoundOperationResponse> {
+        self.request_host(operation_approval::METHOD, request).await
+    }
+}
+
+/// Send one bound call by the method this host takes.
+async fn dispatch(
+    transport: &dyn BindingTransport,
+    request: BoundOperationRequest,
+) -> Result<BoundOperationResponse> {
+    if !transport.takes_payment_ids() {
+        return transport.bound_operation(request).await;
+    }
+    transport
+        .bound_operation_v2(BoundOperationRequestV2 {
+            request,
+            request_id: REQUEST_ID.try_with(Clone::clone).ok(),
+            exchange_id: EXCHANGE_ID.try_with(Clone::clone).ok().flatten(),
+        })
+        .await
+}
+
+/// The host refused an operation because an approver did not allow it.
+#[derive(Debug)]
+pub(crate) struct ApprovalRefused(pub(crate) String);
+impl std::fmt::Display for ApprovalRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ApprovalRefused {}
+
+/// Only the host's own refusal carries this prefix on a call it did not
+/// dispatch; a provider's error with the same words is not one.
+fn approval_refusal(response: &BoundOperationResponse) -> bool {
+    matches!(response, BoundOperationResponse::NotDispatched { reason }
+        if reason.starts_with(operation_approval::REFUSAL_PREFIX))
 }
 
 /// Run the binding's setup operation, then verify or write the wallet pin.
@@ -70,8 +124,9 @@ async fn open_handle(
     );
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
     let response = loop {
-        let response = transport
-            .bound_operation(BoundOperationRequest {
+        let response = dispatch(
+            transport,
+            BoundOperationRequest {
                 binding: binding.to_owned(),
                 handle: None,
                 operation: String::new(),
@@ -81,9 +136,11 @@ async fn open_handle(
                 // built-in payments, so an existing wallet is found again.
                 input_json: serde_json::json!({ "directory": directory.join("wallets") })
                     .to_string(),
-            })
-            .await?;
+            },
+        )
+        .await?;
         if matches!(response, BoundOperationResponse::NotDispatched { .. })
+            && !approval_refusal(&response)
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -180,6 +237,11 @@ fn decode(response: BoundOperationResponse) -> Result<(String, String)> {
             }
             Ok((handle, output_json))
         }
+        BoundOperationResponse::NotDispatched { reason }
+            if reason.starts_with(operation_approval::REFUSAL_PREFIX) =>
+        {
+            Err(ApprovalRefused(reason).into())
+        }
         BoundOperationResponse::NotDispatched { reason } => Err(NotDispatched(reason).into()),
         BoundOperationResponse::Uncertain { reason } => {
             anyhow::bail!("uncertain wallet operation: {reason}")
@@ -249,15 +311,16 @@ impl BoundWallet {
                 );
             }
             let call_started = tokio::time::Instant::now();
-            let response = self
-                .transport
-                .bound_operation(BoundOperationRequest {
+            let response = dispatch(
+                &*self.transport,
+                BoundOperationRequest {
                     binding: self.binding.clone(),
                     handle: Some(handle.clone()),
                     operation: operation.into(),
                     input_json: input_json.clone(),
-                })
-                .await?;
+                },
+            )
+            .await?;
             match response {
                 // Only long-poll observations are reissued. A round trip that
                 // lasted roughly the host's 30 s binding deadline is a healthy
@@ -413,7 +476,7 @@ impl WalletProvider for BoundWallet {
 fn pay_error(error: anyhow::Error) -> PayError {
     if let Some(structured) = error.downcast_ref::<WalletCallError>() {
         structured.0.clone().into_pay_error()
-    } else if error.is::<NotDispatched>() {
+    } else if error.is::<NotDispatched>() || error.is::<ApprovalRefused>() {
         PayError::NotSubmitted(error)
     } else {
         PayError::Uncertain(error)
@@ -477,6 +540,14 @@ mod tests {
         uncertain_delay: Mutex<Option<std::time::Duration>>,
         /// Optional features override returned from `wallet_open`.
         features_override: Mutex<Option<WalletFeatures>>,
+        /// The host lists `operation_approval.v1`.
+        approvals: std::sync::atomic::AtomicBool,
+        /// Refuse `wallet_pay` with this reason, or answer it as a provider
+        /// error with this message.
+        pay_refusal: Mutex<Option<String>>,
+        pay_provider_error: Mutex<Option<String>>,
+        /// Every call as the host received it: method and parameters.
+        received: Mutex<Vec<(&'static str, serde_json::Value)>>,
     }
 
     impl FakeHost {
@@ -509,6 +580,31 @@ mod tests {
             &self,
             request: BoundOperationRequest,
         ) -> Result<BoundOperationResponse> {
+            self.received.lock().unwrap().push((
+                operation_binding::METHOD,
+                serde_json::to_value(&request).unwrap(),
+            ));
+            self.answer(request).await
+        }
+
+        fn takes_payment_ids(&self) -> bool {
+            self.approvals.load(Ordering::SeqCst)
+        }
+
+        async fn bound_operation_v2(
+            &self,
+            request: BoundOperationRequestV2,
+        ) -> Result<BoundOperationResponse> {
+            self.received.lock().unwrap().push((
+                operation_approval::METHOD,
+                serde_json::to_value(&request).unwrap(),
+            ));
+            self.answer(request.request).await
+        }
+    }
+
+    impl FakeHost {
+        async fn answer(&self, request: BoundOperationRequest) -> Result<BoundOperationResponse> {
             let generation = self.provider_generation.load(Ordering::SeqCst);
             let Some(handle) = request.handle else {
                 let handle = format!("handle-{}", self.setups.fetch_add(1, Ordering::SeqCst));
@@ -544,6 +640,19 @@ mod tests {
                     reason: "handle requires setup and identity revalidation".into(),
                 });
             }
+            if request.operation == ops::PAY {
+                if let Some(reason) = self.pay_refusal.lock().unwrap().clone() {
+                    return Ok(BoundOperationResponse::NotDispatched { reason });
+                }
+                if let Some(message) = self.pay_provider_error.lock().unwrap().clone() {
+                    return Ok(BoundOperationResponse::Responded {
+                        handle,
+                        output_json: json!({"message": message, "kind": "not_submitted"})
+                            .to_string(),
+                        is_error: true,
+                    });
+                }
+            }
             self.dispatched
                 .lock()
                 .unwrap()
@@ -573,6 +682,96 @@ mod tests {
                 is_error: false,
             })
         }
+    }
+
+    fn invoice() -> Invoice {
+        crate::tests::invoice(1, 1000)
+    }
+
+    #[tokio::test]
+    async fn a_host_without_approvals_gets_the_unchanged_call() {
+        let host = Arc::new(FakeHost::default());
+        let (wallet, _directory) = opened(&host).await;
+        REQUEST_ID
+            .scope("request-1".into(), wallet.pay(&invoice(), 1000, 1100))
+            .await
+            .unwrap();
+        for (method, params) in host.received.lock().unwrap().iter() {
+            assert_eq!(*method, operation_binding::METHOD);
+            assert!(params.get("request_id").is_none());
+            assert!(params.get("request").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_with_approvals_is_told_which_request_a_payment_is_for() {
+        let host = Arc::new(FakeHost::default());
+        host.approvals.store(true, Ordering::SeqCst);
+        let (wallet, _directory) = opened(&host).await;
+        let invoice = invoice();
+        // A deposit: no exchange yet. Then a final that knows its exchange,
+        // and a call outside any payment.
+        REQUEST_ID
+            .scope("request-1".into(), wallet.pay(&invoice, 1000, 1100))
+            .await
+            .unwrap();
+        EXCHANGE_ID
+            .scope(
+                Some("exchange-1".into()),
+                REQUEST_ID.scope("request-1".into(), wallet.pay(&invoice, 1000, 1100)),
+            )
+            .await
+            .unwrap();
+        wallet.balance().await.unwrap();
+        let received = host.received.lock().unwrap().clone();
+        assert!(
+            received
+                .iter()
+                .all(|(method, _)| *method == operation_approval::METHOD)
+        );
+        let ids: Vec<_> = received
+            .iter()
+            .skip(1)
+            .map(|(_, params)| {
+                (
+                    params["request"]["operation"].as_str().unwrap(),
+                    params["request_id"].as_str(),
+                    params["exchange_id"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                (ops::PAY, Some("request-1"), None),
+                (ops::PAY, Some("request-1"), Some("exchange-1")),
+                (ops::BALANCE, None, None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_hosts_own_refusal_counts_as_an_approval_refusal() {
+        let refused_by = |error: &PayError| match error {
+            PayError::NotSubmitted(error) => error.downcast_ref::<ApprovalRefused>().is_some(),
+            _ => panic!("expected a payment that was not submitted: {error:?}"),
+        };
+        let reason = format!("{}over the limit", operation_approval::REFUSAL_PREFIX);
+
+        let host = Arc::new(FakeHost::default());
+        let (wallet, _directory) = opened(&host).await;
+        *host.pay_refusal.lock().unwrap() = Some(reason.clone());
+        let error = wallet.pay(&invoice(), 1000, 1100).await.unwrap_err();
+        assert!(refused_by(&error));
+
+        *host.pay_refusal.lock().unwrap() = Some("provider not ready".into());
+        let error = wallet.pay(&invoice(), 1000, 1100).await.unwrap_err();
+        assert!(!refused_by(&error));
+
+        *host.pay_refusal.lock().unwrap() = None;
+        *host.pay_provider_error.lock().unwrap() = Some(reason);
+        let error = wallet.pay(&invoice(), 1000, 1100).await.unwrap_err();
+        assert!(!refused_by(&error));
     }
 
     async fn opened(host: &Arc<FakeHost>) -> (BoundWallet, tempfile::TempDir) {

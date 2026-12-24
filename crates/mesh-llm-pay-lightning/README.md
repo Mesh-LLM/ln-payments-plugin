@@ -137,6 +137,21 @@ after the host's binding deadline; that does not retry a payment. One outstandin
 ticket per buyer/model is supported; restart abandons interrupted work and drops
 unconsumed tickets rather than replaying inference.
 
+### Operator approval of payments
+
+A MeshLLM host can ask an approving plugin before it pays
+(`approve_operations`). On a host that lists `operation_approval.v1`,
+`pay-lightning` sends its wallet calls as `plugin/bound_operation_v2`, naming the
+payment request (`request_id`, the same for the deposit and the final invoice)
+and, when the buyer knows it, the exchange (`exchange_id`). Other hosts get the
+unchanged `plugin/bound_operation`.
+
+A refusal means nothing was paid. A refused deposit ends the request that was
+waiting for it with payment required, and the next request asks for a new quote.
+If the seller does not echo the quote's `correlation_id`, that request waits for
+its deadline instead. A refused final invoice stays unpaid and is not submitted
+again.
+
 ## Offline development and evidence boundaries
 
 Run `just check`, `just test`, `just build`, `just package` from the repository

@@ -504,7 +504,10 @@ pub struct Engine {
     requote: std::sync::Mutex<BTreeSet<String>>,
     /// Buyer: each seller's reason for not quoting a request, by the quote it
     /// answered, so only that request takes it.
-    quote_refused: std::sync::Mutex<Recent<Refusal>>,
+    quote_refused: std::sync::Mutex<Recent<Option<Refusal>>>,
+    /// Buyer: admission ID to quote key of a deposit an approver refused, held
+    /// until its `DepositFailed` has been sent.
+    approval_refusals: std::sync::Mutex<BTreeMap<String, String>>,
     /// Seller: peers whose `Hello` named a protocol version this node cannot quote.
     incompatible: std::sync::Mutex<Recent<()>>,
     /// Seller: the models each buyer named in its Hello. A buyer that named
@@ -597,6 +600,7 @@ impl Engine {
             ready_seen: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
             requote: Default::default(),
             quote_refused: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            approval_refusals: Default::default(),
             incompatible: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             wanted: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             asked: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
@@ -776,7 +780,7 @@ impl Engine {
             }]),
             Message::Quote => self.quote(peer, None).await,
             Message::Admission { terms, invoice } => {
-                self.accept_admission(peer, terms, invoice).await
+                self.accept_admission(peer, terms, invoice, quote).await
             }
             Message::Paid { id } => self.receive_paid(peer, id).await,
             Message::Settlement { id, bill } => self.receive_settlement(peer, id, bill).await,
@@ -859,15 +863,47 @@ impl Engine {
             if !quote.is_empty() {
                 self.quote_refused
                     .lock_unpoisoned()
-                    .set(&refusal_key(peer, quote, &model), reason);
+                    .set(&refusal_key(peer, quote, &model), Some(reason));
                 self.changed.notify_waiters();
             }
         }
         vec![]
     }
 
-    /// Why `peer` refused the quote `quote` for `model`, if it did.
-    fn refused_quote(&self, peer: &str, quote: &str, model: &str) -> Option<Refusal> {
+    /// Buyer: an approver that refused this deposit would refuse a new one, so
+    /// the request whose quote led here ends once the seller has been told.
+    fn hold_approval_refusal(
+        &self,
+        peer: &str,
+        quote: &str,
+        terms: &AdmissionTerms,
+        error: &anyhow::Error,
+    ) {
+        if error
+            .downcast_ref::<wallet_binding::ApprovalRefused>()
+            .is_some()
+            && !quote.is_empty()
+            && quote.len() <= MAX_ADMISSION_ID_BYTES
+        {
+            self.approval_refusals
+                .lock_unpoisoned()
+                .insert(terms.id.clone(), refusal_key(peer, quote, &terms.model));
+        }
+    }
+
+    /// Buyer: the `DepositFailed` for `id` has left (or could not): end the
+    /// wait of the request whose refused deposit it reports.
+    pub fn deposit_failure_sent(&self, id: &str) {
+        let Some(key) = self.approval_refusals.lock_unpoisoned().remove(id) else {
+            return;
+        };
+        self.quote_refused.lock_unpoisoned().set(&key, None);
+        self.changed.notify_waiters();
+    }
+
+    /// How the quote `quote` for `model` ended early, if it did: refused by
+    /// `peer` with a reason, or (`None`) its deposit refused here.
+    fn refused_quote(&self, peer: &str, quote: &str, model: &str) -> Option<Option<Refusal>> {
         let refused = self.quote_refused.lock_unpoisoned();
         [model, ""]
             .iter()
@@ -1132,15 +1168,17 @@ impl Engine {
         let cancel = CancelReport::new(|| {
             self.report_final_unresolved(&id, final_invoice.as_ref(), true);
         });
-        let settled = self
-            .service
-            .settle_final(SettleFinalRequest {
-                request_id: id.clone(),
-                usage: Some(bill.usage),
-                bill_msat: Some(bill.bill_msat),
-                deposit_applied_msat: bill.deposit_msat.min(bill.bill_msat),
-                invoice: bill.invoice,
-            })
+        let settled = mesh_llm_payments::payment_ids::EXCHANGE_ID
+            .scope(
+                self.lifecycle.payer_exchange_id(&id),
+                self.service.settle_final(SettleFinalRequest {
+                    request_id: id.clone(),
+                    usage: Some(bill.usage),
+                    bill_msat: Some(bill.bill_msat),
+                    deposit_applied_msat: bill.deposit_msat.min(bill.bill_msat),
+                    invoice: bill.invoice,
+                }),
+            )
             .await;
         cancel.disarm();
         let settled = match settled {
@@ -1321,6 +1359,7 @@ impl Engine {
         peer: &str,
         terms: AdmissionTerms,
         invoice: Option<Invoice>,
+        quote: &str,
     ) -> Result<Vec<Message>> {
         // Only a seller this node quoted may be admitted: an unsolicited
         // admission from any other peer never reaches the wallet.
@@ -1449,6 +1488,7 @@ impl Engine {
                         return Err(error);
                     }
                     self.release_buyer_admission(peer, &terms.model, &terms.id);
+                    self.hold_approval_refusal(peer, quote, &terms, &error);
                     crate::diagnostics::record_error(
                         &error.context("deposit failed; quoting again"),
                     );
@@ -2486,7 +2526,10 @@ impl Engine {
             // A seller's refusal of this request's own quote ends it before any
             // ticket is claimed or dispatch marker written.
             if let Some(reason) = quote.and_then(|quote| self.refused_quote(peer, quote, model)) {
-                if let Some(exchange) = exchange {
+                // The `refused` event reports the seller's reason only.
+                if let Some(exchange) = exchange
+                    && let Some(reason) = reason
+                {
                     self.lifecycle
                         .payer_refused(exchange, Some(peer), attempt, reason);
                 }
