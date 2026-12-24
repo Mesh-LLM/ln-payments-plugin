@@ -250,9 +250,27 @@ async fn start(
     }
     engine.lifecycle.attach(context.owned());
     engine.start().await?;
+    let (seller, mut announcer) = (engine.clone(), context.owned());
+    // Beside start-up, which no unreachable buyer may hold back.
+    tokio::spawn(async move { announce_dropped(&seller, &mut announcer).await });
     observe_receipts(Arc::downgrade(&engine), Some(context.owned()));
     reconcile_buyer_loop(Arc::downgrade(&engine), Some(context.owned()));
     Ok(())
+}
+
+/// How long one buyer may take to be told its ticket is gone.
+const ANNOUNCE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Send each of [`Engine::dropped_tickets`] once, best effort: a buyer that
+/// misses it spends one request on the dead ticket.
+pub(crate) async fn announce_dropped(engine: &Engine, channel: &mut impl QuoteChannel) {
+    for (peer, message) in engine.dropped_tickets() {
+        let sent = channel.send_quote(&peer, &message, "");
+        let result = tokio::time::timeout(ANNOUNCE_DEADLINE, sent).await;
+        if let Err(error) = result.map_err(anyhow::Error::from).and_then(|sent| sent) {
+            record_error(&error.context("tell a buyer its ticket is gone"));
+        }
+    }
 }
 
 fn engine_of(slot: &EngineSlot) -> Result<Arc<Engine>> {

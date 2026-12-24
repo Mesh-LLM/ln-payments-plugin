@@ -650,6 +650,16 @@ impl Engine {
     }
     /// Open the configured wallet during plugin startup, for either role. The
     /// service caches the provider, so concurrent admission uses the same open.
+    /// Seller: what to tell each buyer whose paid ticket this start dropped, so
+    /// it does not spend a request on one.
+    pub fn dropped_tickets(&self) -> Vec<(String, Message)> {
+        self.tickets
+            .take_dropped()
+            .into_iter()
+            .map(|(peer, id)| (peer, Message::Abandoned { id }))
+            .collect()
+    }
+
     pub async fn start(&self) -> Result<()> {
         self.service
             .wallet()

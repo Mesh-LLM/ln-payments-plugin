@@ -7091,3 +7091,140 @@ async fn the_wallet_is_told_the_request_of_a_deposit_and_the_exchange_of_a_final
         ]
     );
 }
+
+/// The seller's plugin, stopped and opened again over the same directory.
+fn restarted(old: Arc<Engine>, directory: &std::path::Path, network: &Arc<Network>) -> Engine {
+    drop(old);
+    let wallet = Arc::new(Wallet(network.clone(), true));
+    let service = Arc::new(PaymentService::with_provider(directory, wallet).unwrap());
+    Engine::new(service, "706179", 0, directory).unwrap()
+}
+
+/// Records each announcement; the first one hangs or fails.
+struct Announced {
+    sent: Vec<(String, String)>,
+    hang_first: bool,
+    tried: usize,
+}
+impl crate::runtime::QuoteChannel for Announced {
+    async fn send_quote(&mut self, peer: &str, message: &Message, _: &str) -> Result<()> {
+        self.tried += 1;
+        if self.tried == 1 {
+            if self.hang_first {
+                std::future::pending::<()>().await;
+            }
+            bail!("fixture channel is down");
+        }
+        let Message::Abandoned { id } = message else {
+            panic!("not an abandonment")
+        };
+        self.sent.push((peer.into(), id.clone()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_restarted_seller_names_only_the_paid_unused_tickets_it_dropped() {
+    let f = Fixture::new();
+    let tickets = &f.seller.tickets;
+    tickets.insert("spent", "buyer", "model").unwrap();
+    tickets.ready("spent", "buyer").unwrap();
+    assert!(tickets.consume("buyer", "model", "exchange").unwrap());
+    tickets.insert("paid", "buyer", "model").unwrap();
+    tickets.ready("paid", "buyer").unwrap();
+    tickets.insert("unpaid", "buyer", "model").unwrap();
+
+    let seller = restarted(f.seller, f._seller_dir.path(), &f.network);
+    let dropped = seller.dropped_tickets();
+    assert!(
+        matches!(&dropped[..], [(peer, Message::Abandoned { id })] if peer == "buyer" && id == "paid")
+    );
+    assert!(seller.dropped_tickets().is_empty(), "told once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_buyer_does_not_stop_the_next_announcement() {
+    for hang_first in [false, true] {
+        let f = Fixture::new();
+        for (id, peer) in [("one", "first"), ("two", "second")] {
+            f.seller.tickets.insert(id, peer, "model").unwrap();
+            f.seller.tickets.ready(id, peer).unwrap();
+        }
+        let mut channel = Announced {
+            sent: vec![],
+            hang_first,
+            tried: 0,
+        };
+        let seller = restarted(f.seller, f._seller_dir.path(), &f.network);
+        crate::runtime::announce_dropped(&seller, &mut channel).await;
+        assert_eq!(channel.sent, [("second".into(), "two".into())]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_buyer_told_of_a_seller_restart_quotes_again_instead_of_spending_the_ticket() {
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    let ready = Message::Ready { id: id.clone() };
+    f.buyer.channel("seller", ready).await.unwrap();
+    let seller = restarted(f.seller, f._seller_dir.path(), &f.network);
+
+    let mut replies = vec![];
+    for (_, message) in seller.dropped_tickets() {
+        replies.extend(f.buyer.channel("seller", message).await.unwrap());
+    }
+    assert!(replies.iter().any(|m| matches!(m, Message::Quote)));
+    // A `Ready` still on its way does not bring the ticket back.
+    let late = Message::Ready { id: id.clone() };
+    f.buyer.channel("seller", late).await.unwrap();
+    let decision = f
+        .buyer
+        .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+        .await
+        .unwrap()
+        .decision;
+    assert_eq!(decision, Decision::Deny);
+}
+
+/// What a restart notice cannot undo: a ticket already claimed is dispatched.
+#[tokio::test]
+async fn an_abandonment_does_not_stop_a_ticket_already_claimed() {
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    let ready = Message::Ready { id: id.clone() };
+    f.buyer.channel("seller", ready).await.unwrap();
+    let key = ("seller".to_owned(), "model".to_owned());
+    assert_eq!(f.buyer.pop_ready_ticket(&key), Some(id.clone()));
+    let gone = Message::Abandoned { id: id.clone() };
+    f.buyer.channel("seller", gone).await.unwrap();
+    let ledger = &f.buyer.service.ledger;
+    assert!(
+        ledger
+            .mark_metered_dispatched_with_audit(&id, false)
+            .is_ok()
+    );
+}
+
+/// The other boundary: a deposit still pending keeps its record for later
+/// reconciliation, whatever the seller says.
+#[tokio::test]
+async fn an_abandonment_keeps_a_pending_deposit() {
+    let f = Fixture::new();
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission { terms, invoice } = &admission else {
+        panic!("not admission")
+    };
+    let (id, hash) = (terms.id.clone(), invoice.clone().unwrap().payment_hash);
+    f.network.lose_next_pay.store(true, Ordering::SeqCst);
+    let _ = f.buyer.channel("seller", admission).await;
+
+    let gone = Message::Abandoned { id: id.clone() };
+    assert!(f.buyer.channel("seller", gone).await.is_err());
+    let charge = f.buyer.service.ledger.request_charge_state(&id, 0, &hash);
+    assert_eq!(charge.unwrap().as_deref(), Some("pending"));
+}
