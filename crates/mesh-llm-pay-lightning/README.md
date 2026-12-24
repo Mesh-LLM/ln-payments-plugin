@@ -110,9 +110,9 @@ The host must grant required metadata/admission access to `request_received`,
 `backend_selected`, `exchange_finished`, header
 `x-plugin-7061792d6c696768746e696e67-pay-terms`, a 30000 ms deadline and peer block
 permission. See the host's exchange contract,
-[`mesh/docs/plugins/openai-exchange-lifecycle.md`](https://github.com/Mesh-LLM/mesh-llm/blob/eba2a8ecf/mesh/docs/plugins/openai-exchange-lifecycle.md),
+[`mesh/docs/plugins/openai-exchange-lifecycle.md`](https://github.com/Mesh-LLM/mesh-llm/blob/0144caa87388b04ed0790dbd3382164d429beb68/mesh/docs/plugins/openai-exchange-lifecycle.md),
 and the operator-bound operations section of
-[`mesh/docs/plugins/README.md`](https://github.com/Mesh-LLM/mesh-llm/blob/eba2a8ecf/mesh/docs/plugins/README.md)
+[`mesh/docs/plugins/README.md`](https://github.com/Mesh-LLM/mesh-llm/blob/0144caa87388b04ed0790dbd3382164d429beb68/mesh/docs/plugins/README.md)
 at the pinned mesh-llm revision.
 
 ## Admission, settlement and lifecycle
