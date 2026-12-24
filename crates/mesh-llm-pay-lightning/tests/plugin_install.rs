@@ -18,8 +18,8 @@ fn options(root: &Path, catalog_url: String) -> PluginInstallOptions {
         install_root: root.join("installed"),
         catalog_url,
         target: PluginTarget::current().unwrap(),
-        // The release this SDK pin builds into; the archive declares no bounds.
-        host_version: env!("CARGO_PKG_VERSION").into(),
+        // The MeshLLM release of the pinned SDK revision.
+        host_version: "0.81.0".into(),
     }
 }
 

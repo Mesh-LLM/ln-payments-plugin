@@ -30,8 +30,8 @@ fn install(root: &Path) -> PathBuf {
         install_root: root.join("installed"),
         catalog_url: "http://unused.invalid".into(),
         target: PluginTarget::current().unwrap(),
-        // The release this SDK pin builds into; the archive declares no bounds.
-        host_version: env!("CARGO_PKG_VERSION").into(),
+        // The MeshLLM release of the pinned SDK revision.
+        host_version: "0.81.0".into(),
     };
     let outcome =
         install_plugin_archive("pay-lightning", "0.1.0", &archive, &options, &mut |_| {}).unwrap();

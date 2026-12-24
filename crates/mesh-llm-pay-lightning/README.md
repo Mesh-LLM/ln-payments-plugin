@@ -147,10 +147,11 @@ and, when the buyer knows it, the exchange (`exchange_id`). Other hosts get the
 unchanged `plugin/bound_operation`.
 
 A refusal means nothing was paid. A refused deposit ends the request that was
-waiting for it with payment required, and the next request asks for a new quote.
-If the seller does not echo the quote's `correlation_id`, that request waits for
-its deadline instead. A refused final invoice stays unpaid and is not submitted
-again.
+waiting for it with payment required: no other seller is quoted for it, though a
+ticket already paid or a free seller can still serve it. The next request asks
+for a new quote. If the seller does not echo the quote's `correlation_id`, that
+request waits for its deadline instead. A refused final invoice stays unpaid and
+is not submitted again.
 
 ## Offline development and evidence boundaries
 

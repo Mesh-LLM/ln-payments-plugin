@@ -336,6 +336,21 @@ fn unresolved_outcome(state: Option<&str>, cancelled: bool) -> Option<Outcome> {
     }
 }
 
+/// The host request behind a quote.
+#[derive(Clone)]
+struct QuotedFor {
+    request: String,
+    exchange: Option<String>,
+}
+
+/// The host's id for the whole request, which a retry on another seller keeps.
+fn host_request(event: &Value) -> Option<&str> {
+    event["request_id"]
+        .as_str()
+        .or_else(|| event["exchange_id"].as_str())
+        .filter(|id| !id.is_empty() && id.len() <= MAX_ADMISSION_ID_BYTES)
+}
+
 fn refusal_key(peer: &str, quote: &str, model: &str) -> String {
     format!("{peer}\0{quote}\0{model}")
 }
@@ -504,10 +519,14 @@ pub struct Engine {
     requote: std::sync::Mutex<BTreeSet<String>>,
     /// Buyer: each seller's reason for not quoting a request, by the quote it
     /// answered, so only that request takes it.
-    quote_refused: std::sync::Mutex<Recent<Option<Refusal>>>,
-    /// Buyer: admission ID to quote key of a deposit an approver refused, held
-    /// until its `DepositFailed` has been sent.
+    quote_refused: std::sync::Mutex<Recent<Refusal>>,
+    /// Buyer: the host request that sent each quote, keyed like a refusal.
+    quoted_for: std::sync::Mutex<Recent<QuotedFor>>,
+    /// Buyer: admission ID to host request of a deposit an approver refused,
+    /// held until its `DepositFailed` has been sent.
     approval_refusals: std::sync::Mutex<BTreeMap<String, String>>,
+    /// Buyer: host requests an approver's refusal ended.
+    refused_requests: std::sync::Mutex<Recent<()>>,
     /// Seller: peers whose `Hello` named a protocol version this node cannot quote.
     incompatible: std::sync::Mutex<Recent<()>>,
     /// Seller: the models each buyer named in its Hello. A buyer that named
@@ -600,7 +619,9 @@ impl Engine {
             ready_seen: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
             requote: Default::default(),
             quote_refused: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            quoted_for: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             approval_refusals: Default::default(),
+            refused_requests: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             incompatible: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             wanted: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             asked: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
@@ -863,47 +884,63 @@ impl Engine {
             if !quote.is_empty() {
                 self.quote_refused
                     .lock_unpoisoned()
-                    .set(&refusal_key(peer, quote, &model), Some(reason));
+                    .set(&refusal_key(peer, quote, &model), reason);
                 self.changed.notify_waiters();
             }
         }
         vec![]
     }
 
+    /// Buyer: the host request `event` is about to quote `peer` as `quote`.
+    pub fn quote_sent(&self, peer: &str, quote: &str, model: &str, event: &Value) {
+        if let Some(request) = host_request(event) {
+            self.quoted_for.lock_unpoisoned().set(
+                &refusal_key(peer, quote, model),
+                QuotedFor {
+                    request: request.to_owned(),
+                    exchange: event["exchange_id"].as_str().map(str::to_owned),
+                },
+            );
+        }
+    }
+
+    /// Buyer: whether an approver's refusal already ended the request `event`
+    /// belongs to, so no seller is quoted for it again.
+    pub fn approval_ended(&self, event: &Value) -> bool {
+        host_request(event).is_some_and(|request| {
+            self.refused_requests
+                .lock_unpoisoned()
+                .get(request)
+                .is_some()
+        })
+    }
+
     /// Buyer: an approver that refused this deposit would refuse a new one, so
-    /// the request whose quote led here ends once the seller has been told.
-    fn hold_approval_refusal(
-        &self,
-        peer: &str,
-        quote: &str,
-        terms: &AdmissionTerms,
-        error: &anyhow::Error,
-    ) {
+    /// the host request whose quote led here ends once the seller has been told.
+    fn hold_approval_refusal(&self, id: &str, request: Option<String>, error: &anyhow::Error) {
         if error
             .downcast_ref::<wallet_binding::ApprovalRefused>()
             .is_some()
-            && !quote.is_empty()
-            && quote.len() <= MAX_ADMISSION_ID_BYTES
+            && let Some(request) = request
         {
             self.approval_refusals
                 .lock_unpoisoned()
-                .insert(terms.id.clone(), refusal_key(peer, quote, &terms.model));
+                .insert(id.to_owned(), request);
         }
     }
 
     /// Buyer: the `DepositFailed` for `id` has left (or could not): end the
-    /// wait of the request whose refused deposit it reports.
+    /// request whose refused deposit it reports.
     pub fn deposit_failure_sent(&self, id: &str) {
-        let Some(key) = self.approval_refusals.lock_unpoisoned().remove(id) else {
+        let Some(request) = self.approval_refusals.lock_unpoisoned().remove(id) else {
             return;
         };
-        self.quote_refused.lock_unpoisoned().set(&key, None);
+        self.refused_requests.lock_unpoisoned().set(&request, ());
         self.changed.notify_waiters();
     }
 
-    /// How the quote `quote` for `model` ended early, if it did: refused by
-    /// `peer` with a reason, or (`None`) its deposit refused here.
-    fn refused_quote(&self, peer: &str, quote: &str, model: &str) -> Option<Option<Refusal>> {
+    /// Why `peer` refused the quote `quote` for `model`, if it did.
+    fn refused_quote(&self, peer: &str, quote: &str, model: &str) -> Option<Refusal> {
         let refused = self.quote_refused.lock_unpoisoned();
         [model, ""]
             .iter()
@@ -1460,12 +1497,21 @@ impl Engine {
             let cancel = CancelReport::new(|| {
                 self.report_deposit_unresolved(&terms, cap, &invoice, true);
             });
-            let paid = self
-                .service
-                .pay_deposit(PayDepositRequest {
-                    request_id: terms.id.clone(),
-                    invoice: invoice.clone(),
-                })
+            let quoted = self
+                .quoted_for
+                .lock_unpoisoned()
+                .get(&refusal_key(peer, quote, &terms.model))
+                .cloned();
+            let (request, exchange) =
+                quoted.map_or((None, None), |q| (Some(q.request), q.exchange));
+            let paid = mesh_llm_payments::payment_ids::EXCHANGE_ID
+                .scope(
+                    exchange,
+                    self.service.pay_deposit(PayDepositRequest {
+                        request_id: terms.id.clone(),
+                        invoice: invoice.clone(),
+                    }),
+                )
                 .await;
             cancel.disarm();
             match paid {
@@ -1488,7 +1534,7 @@ impl Engine {
                         return Err(error);
                     }
                     self.release_buyer_admission(peer, &terms.model, &terms.id);
-                    self.hold_approval_refusal(peer, quote, &terms, &error);
+                    self.hold_approval_refusal(&terms.id, request, &error);
                     crate::diagnostics::record_error(
                         &error.context("deposit failed; quoting again"),
                     );
@@ -2441,7 +2487,7 @@ impl Engine {
         attempt: Option<u64>,
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
-        self.buyer_wait_inner(peer, model, exchange, attempt, None, None, deadline)
+        self.buyer_wait_inner(peer, model, exchange, attempt, None, (None, None), deadline)
             .await
     }
     /// [`Self::buyer_wait`] driven directly by a `backend_selected` host event,
@@ -2476,7 +2522,8 @@ impl Engine {
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
         });
-        self.buyer_wait_inner(peer, model, exchange, attempt, audit, quote, deadline)
+        let names = (quote, host_request(event));
+        self.buyer_wait_inner(peer, model, exchange, attempt, audit, names, deadline)
             .await
     }
     // One wait loop shared by the hook, the tests and the quote-aware wait;
@@ -2489,7 +2536,7 @@ impl Engine {
         exchange: Option<&str>,
         attempt: Option<u64>,
         audit_attempt_id: Option<Option<String>>,
-        quote: Option<&str>,
+        (quote, request): (Option<&str>, Option<&str>),
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
         let key = (peer.to_owned(), model.to_owned());
@@ -2526,10 +2573,7 @@ impl Engine {
             // A seller's refusal of this request's own quote ends it before any
             // ticket is claimed or dispatch marker written.
             if let Some(reason) = quote.and_then(|quote| self.refused_quote(peer, quote, model)) {
-                // The `refused` event reports the seller's reason only.
-                if let Some(exchange) = exchange
-                    && let Some(reason) = reason
-                {
+                if let Some(exchange) = exchange {
                     self.lifecycle
                         .payer_refused(exchange, Some(peer), attempt, reason);
                 }
@@ -2621,6 +2665,11 @@ impl Engine {
                 && self.is_free_peer_cached(peer)
             {
                 return Ok(OpenAiExchangeDecision::default());
+            }
+            // Only a ticket already paid or a free seller can still serve a
+            // request whose deposit an approver refused.
+            if request.is_some_and(|r| self.refused_requests.lock_unpoisoned().get(r).is_some()) {
+                return Ok(payment_required());
             }
             let probing_unknown =
                 !self.buy_peers.contains(peer) && !self.known.lock_unpoisoned().contains(peer);

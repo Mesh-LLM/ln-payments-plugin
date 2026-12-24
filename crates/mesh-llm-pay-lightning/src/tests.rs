@@ -6893,14 +6893,28 @@ async fn refused_deposit(f: &Fixture, quote: &str, approval: bool) -> (Vec<Messa
     (replies, id)
 }
 
-async fn wait_for_quote(f: &Fixture, quote: &str, millis: u64) -> (Decision, std::time::Duration) {
+/// The host's selection of the seller for the request `request`, which quoted
+/// it as `quote`.
+fn selected(f: &Fixture, request: &str, quote: &str) -> Value {
+    let mut event = gate(&format!("exchange-of-{request}"), "buyer");
+    event["request_id"] = json!(request);
+    f.buyer.quote_sent("seller", quote, "model", &event);
+    event
+}
+
+async fn wait_for(
+    f: &Fixture,
+    event: &Value,
+    quote: &str,
+    millis: u64,
+) -> (Decision, std::time::Duration) {
     let start = tokio::time::Instant::now();
     let decision = f
         .buyer
         .buyer_wait_for_quote(
             "seller",
             "model",
-            &gate("buyer-exchange", "buyer"),
+            event,
             Some(quote),
             std::time::Duration::from_millis(millis),
         )
@@ -6911,36 +6925,51 @@ async fn wait_for_quote(f: &Fixture, quote: &str, millis: u64) -> (Decision, std
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_approval_refused_deposit_ends_only_its_quotes_request() {
+async fn an_approval_refused_deposit_ends_only_its_host_request() {
     let f = Fixture::new();
     // The buyer is connected, so only a requote would quote this seller again.
     f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let first = selected(&f, "first", "q1");
+    let second = selected(&f, "second", "q2");
     let (replies, id) = refused_deposit(&f, "q1", true).await;
     assert!(matches!(&replies[..], [Message::DepositFailed { id: failed }] if *failed == id));
     assert_eq!(f.network.sends.load(Ordering::SeqCst), 0);
+    // The approver was told the exchange the cold deposit is for.
+    assert_eq!(
+        *f.network.pay_ids.lock().unwrap(),
+        [(Some(id.clone()), Some("exchange-of-first".into()))]
+    );
 
     // Until the seller has been told, the request keeps waiting.
-    let (_, waited) = wait_for_quote(&f, "q1", 100).await;
-    assert!(waited >= std::time::Duration::from_millis(100));
+    let limit = std::time::Duration::from_millis(1000);
+    assert!(!f.buyer.approval_ended(&first));
+    assert!(wait_for(&f, &first, "q1", 100).await.1 >= std::time::Duration::from_millis(100));
 
     let waiting = async {
         tokio::join!(
-            wait_for_quote(&f, "q1", 1000),
-            wait_for_quote(&f, "q2", 1000)
+            wait_for(&f, &first, "q1", 1000),
+            wait_for(&f, &second, "q2", 1000)
         )
     };
     let tell = async {
         tokio::task::yield_now().await;
         f.buyer.deposit_failure_sent(&id);
     };
-    let (((refused, first), (_, other)), ()) = tokio::join!(waiting, tell);
+    let (((refused, waited), (_, other)), ()) = tokio::join!(waiting, tell);
     assert_eq!(refused, Decision::Deny);
-    assert!(first < std::time::Duration::from_millis(1000));
-    assert!(other >= std::time::Duration::from_millis(1000));
+    assert!(waited < limit);
+    assert!(other >= limit);
 
-    // A verdict that is already there ends a wait that starts after it.
-    assert!(wait_for_quote(&f, "q1", 1000).await.1 < std::time::Duration::from_millis(1000));
+    // A retry of the same request, under a new exchange, is not quoted again
+    // and ends at once.
+    let mut retry = gate("another-exchange", "buyer");
+    retry["request_id"] = json!("first");
+    assert!(f.buyer.approval_ended(&retry));
+    let (decision, waited) = wait_for(&f, &retry, "q3", 1000).await;
+    assert_eq!(decision, Decision::Deny);
+    assert!(waited < limit);
     // The next request quotes the seller again.
+    assert!(!f.buyer.approval_ended(&second));
     let again = f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
     assert!(again.iter().any(|m| matches!(m, Message::Quote)));
 }
@@ -6948,10 +6977,41 @@ async fn an_approval_refused_deposit_ends_only_its_quotes_request() {
 #[tokio::test(start_paused = true)]
 async fn another_refused_deposit_leaves_the_request_waiting() {
     let f = Fixture::new();
+    let event = selected(&f, "first", "q1");
     let (replies, id) = refused_deposit(&f, "q1", false).await;
     assert!(matches!(&replies[..], [Message::DepositFailed { .. }]));
     f.buyer.deposit_failure_sent(&id);
-    assert!(wait_for_quote(&f, "q1", 500).await.1 >= std::time::Duration::from_millis(500));
+    assert!(!f.buyer.approval_ended(&event));
+    assert!(wait_for(&f, &event, "q1", 500).await.1 >= std::time::Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn a_refused_final_is_not_submitted_again() {
+    let f = Fixture::new();
+    let id = f.dispatch().await;
+    f.seller.gate(&gate("x", "buyer")).unwrap();
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "x",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let Message::Settlement { id: _, bill } = &settlement else {
+        panic!("not bill")
+    };
+    let replay = Message::Settlement {
+        id: id.clone(),
+        bill: bill.clone(),
+    };
+    *f.network.refuse_next_pay.lock().unwrap() = Some(true);
+    assert!(f.buyer.channel("seller", settlement).await.is_err());
+    let asked = f.network.pay_ids.lock().unwrap().len();
+    let _ = f.buyer.channel("seller", replay).await;
+    assert_eq!(f.network.pay_ids.lock().unwrap().len(), asked);
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
