@@ -731,24 +731,24 @@ impl Lifecycle {
         }
     }
 
-    /// Publish the payer's `events` for admission `id`, leaving out its paid
-    /// deposit when that was reported before. Then nothing of the `refused`
-    /// exchange is left to say either.
-    fn emit_payer(&self, id: &str, mut events: Vec<Option<Event>>, refused: Option<&str>) {
-        let paid = events
+    /// Publish a `refusal`'s report of admission `id`'s deposit, then the
+    /// `dispatch` events. A deposit reported before drops the whole refusal
+    /// report, and only the deposit from the dispatch.
+    fn emit_payer(&self, id: &str, refusal: Vec<Option<Event>>, mut dispatch: Vec<Option<Event>>) {
+        let paid = refusal
             .iter()
+            .chain(&dispatch)
             .flatten()
             .any(|e| e.phase == "input_settlement_observed");
-        if paid
+        let reported = paid
             && self.sender.get().is_some()
-            && self.first_report.get().is_some_and(|first| !first(id))
-        {
-            events.retain(|e| {
-                e.as_ref()
-                    .is_none_or(|e| e.segment != Some(0) && refused != Some(&e.exchange_id))
-            });
+            && self.first_report.get().is_some_and(|first| !first(id));
+        if reported {
+            dispatch.retain(|e| e.as_ref().is_none_or(|e| e.segment != Some(0)));
+        } else {
+            self.emit(refusal);
         }
-        self.emit(events);
+        self.emit(dispatch);
     }
 
     /// Ask `first` before reporting a paid deposit; it answers true once per
@@ -773,15 +773,14 @@ impl Lifecycle {
             deposit_published: false,
         };
         let mut events = Vec::new();
-        let mut refused_exchange = None;
+        let mut refusal = Vec::new();
         {
             let mut payer = lock_unpoisoned(&self.payer);
             if payer.closed.contains_key(&terms.id) {
                 return;
             }
             if let Some(refused) = payer.refused.remove(&terms.id) {
-                events.extend(refused_events(&refused, &mut admission));
-                refused_exchange = Some(refused.exchange_id);
+                refusal = refused_events(&refused, &mut admission);
             }
             match payer.active.remove(&terms.id) {
                 None => {
@@ -831,7 +830,7 @@ impl Lifecycle {
                 }
             }
         }
-        self.emit_payer(&terms.id, events, refused_exchange.as_deref());
+        self.emit_payer(&terms.id, refusal, events);
     }
 
     /// Payer: the buyer refused `exchange_id` while holding admission `id`,
@@ -865,7 +864,7 @@ impl Lifecycle {
                 None => payer.refused.insert(id, refused),
             }
         }
-        self.emit_payer(id, events, Some(exchange_id));
+        self.emit_payer(id, events, Vec::new());
     }
 
     /// Payer: admission `id` is spent on `exchange_id`, the buyer's own
@@ -921,7 +920,7 @@ impl Lifecycle {
                 }
             }
         }
-        self.emit_payer(id, events, None);
+        self.emit_payer(id, Vec::new(), events);
     }
 
     /// Payer: an admission claimed for a route the host never dispatched is

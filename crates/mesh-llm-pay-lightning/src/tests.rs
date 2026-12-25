@@ -4750,6 +4750,49 @@ async fn a_restart_after_a_refusal_does_not_report_the_deposit_again() {
     assert!(deposit_reports(&seen).is_empty(), "{seen:?}");
 }
 
+/// A refused attempt and a later one of the same exchange, both waiting for
+/// the wallet, over a deposit reported before: the later one keeps its events.
+#[tokio::test]
+async fn a_reported_deposit_drops_the_refusal_and_keeps_the_later_attempt() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission { ref terms, .. } = admission else {
+        panic!("not admission")
+    };
+    let id = terms.id.clone();
+    assert!(f.buyer.service.ledger.first_deposit_report(&id).unwrap());
+    let (credited_tx, credited_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *f.network.pay_credited.lock().unwrap() = Some(credited_tx);
+    *f.network.hold_next_pay.lock().unwrap() = Some(release_rx);
+    let pay_task = f.buyer.channel("seller", admission);
+    let race_task = async {
+        credited_rx.await.unwrap();
+        for (_, message) in f.seller.refresh_receipts().await.unwrap() {
+            f.buyer.channel("seller", message).await.unwrap();
+        }
+        f.buyer
+            .lifecycle
+            .payer_refused(&id, "shared", Some("seller"), Some(1));
+        f.buyer
+            .lifecycle
+            .payer_dispatched(&id, "shared", Some("seller"), Some(2));
+        release_tx.send(()).unwrap();
+    };
+    let (paid, ()) = tokio::join!(pay_task, race_task);
+    paid.unwrap();
+    assert_eq!(
+        drain(&mut events),
+        [("shared".to_string(), "terms_accepted")]
+    );
+}
+
 /// A dispatch taken back while the wallet is still paying reports nothing, so
 /// the refusal that follows reports the deposit.
 #[tokio::test]
