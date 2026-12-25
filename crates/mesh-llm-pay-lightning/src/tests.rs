@@ -1728,7 +1728,6 @@ async fn a_reconnect_with_buying_off_settles_a_dispatched_request() {
     assert!(!f.buyer.recovers_on_peer_up("other"));
     let sends = f.network.sends.load(Ordering::SeqCst);
     // `buy_peers` no longer lists the seller, so it gets nothing but recovery.
-    f.buyer.buy_peers.clear();
     let messages = f.buyer.peer_up("seller").await.unwrap();
     assert!(
         matches!(&messages[..], [Message::Recover { id: recovered }] if recovered == &id),
