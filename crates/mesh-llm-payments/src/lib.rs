@@ -11,6 +11,7 @@ pub mod control;
 pub mod intent;
 pub mod ledger;
 pub mod operations;
+pub mod payment_ids;
 #[cfg(feature = "plugin-server")]
 pub mod plugin_server;
 pub use mesh_llm_wallet::provisioning;

@@ -23,6 +23,7 @@ pub fn manifest_json(name: &str) -> anyhow::Result<String> {
 mod config;
 use anyhow::{Context, Result, bail, ensure};
 pub use config::Config;
+use lifecycle::{Outcome, Refusal};
 use mesh_llm_payments::{ledger::AuditGate, service::PaymentService};
 use mesh_llm_payments_types::{
     contract::*, intent::PaymentIntent, metered_wire::AdmissionTerms, pricing::Pricing,
@@ -179,6 +180,13 @@ pub enum Message {
     Unpriced {
         model: String,
     },
+    /// Seller to buyer: no admission was quoted, and why. `model` is absent
+    /// when the reason applies to every model. A buyer from an earlier release
+    /// cannot parse it, logs an error and behaves as before.
+    Refused {
+        model: Option<String>,
+        reason: Refusal,
+    },
 }
 
 impl Message {
@@ -194,6 +202,7 @@ impl Message {
             Self::Abandoned { .. } => "abandoned",
             Self::DepositFailed { .. } => "deposit_failed",
             Self::Unpriced { .. } => "unpriced",
+            Self::Refused { .. } => "refused",
         }
     }
 }
@@ -290,6 +299,60 @@ impl Drop for InflightExchangeGuard<'_> {
             .finish_inflight_exchange(&self.peer, &self.exchange);
         self.engine.changed.notify_waiters();
     }
+}
+
+/// Reports a pay call that was cancelled mid-flight (a timed-out tick, a
+/// dropped task): runs its closure on drop unless the call returned first.
+struct CancelReport<'a>(Option<Box<dyn FnOnce() + Send + 'a>>);
+
+impl<'a> CancelReport<'a> {
+    fn new(report: impl FnOnce() + Send + 'a) -> Self {
+        Self(Some(Box::new(report)))
+    }
+
+    /// The call returned, so the caller reports what it returned.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelReport<'_> {
+    fn drop(&mut self) {
+        if let Some(report) = self.0.take() {
+            report();
+        }
+    }
+}
+
+/// How a pay call that did not succeed left its charge, from the ledger's
+/// state: nothing to report when it was never submitted. A call cancelled
+/// before any answer is `abandoned`, one that returned an error `uncertain`.
+fn unresolved_outcome(state: Option<&str>, cancelled: bool) -> Option<Outcome> {
+    match state {
+        Some("failed") => Some(Outcome::Failed),
+        Some("pending") if cancelled => Some(Outcome::Abandoned),
+        Some("pending") => Some(Outcome::Uncertain),
+        _ => None,
+    }
+}
+
+/// The host request behind a quote.
+#[derive(Clone)]
+struct QuotedFor {
+    request: String,
+    exchange: Option<String>,
+}
+
+/// The host's id for the whole request, which a retry on another seller keeps.
+fn host_request(event: &Value) -> Option<&str> {
+    event["request_id"]
+        .as_str()
+        .or_else(|| event["exchange_id"].as_str())
+        .filter(|id| !id.is_empty() && id.len() <= MAX_ADMISSION_ID_BYTES)
+}
+
+fn refusal_key(peer: &str, quote: &str, model: &str) -> String {
+    format!("{peer}\0{quote}\0{model}")
 }
 
 struct PaidInflightGuard<'a> {
@@ -454,6 +517,18 @@ pub struct Engine {
     ready_seen: std::sync::Mutex<Recent<()>>,
     /// Sellers whose last deposit failed; the next selected request quotes again.
     requote: std::sync::Mutex<BTreeSet<String>>,
+    /// Buyer: each seller's reason for not quoting a request, by the quote it
+    /// answered, so only that request takes it.
+    quote_refused: std::sync::Mutex<Recent<Refusal>>,
+    /// Buyer: the host request that sent each quote, keyed like a refusal.
+    quoted_for: std::sync::Mutex<Recent<QuotedFor>>,
+    /// Buyer: admission ID to host request of a deposit an approver refused,
+    /// held until its `DepositFailed` has been sent.
+    approval_refusals: std::sync::Mutex<BTreeMap<String, String>>,
+    /// Buyer: host requests an approver's refusal ended.
+    refused_requests: std::sync::Mutex<Recent<()>>,
+    /// Seller: peers whose `Hello` named a protocol version this node cannot quote.
+    incompatible: std::sync::Mutex<Recent<()>>,
     /// Seller: the models each buyer named in its Hello. A buyer that named
     /// none gets a ticket for every priced model, as older buyers expect.
     wanted: std::sync::Mutex<Recent<Recent<()>>>,
@@ -506,6 +581,22 @@ pub struct Engine {
     pub buying: BTreeMap<String, Pricing>,
     pub buy_peers: BTreeSet<String>,
 }
+/// A lifecycle publisher that reports each paid deposit once, as the ledger
+/// records it. A ledger that cannot say reports nothing.
+fn deposit_once_lifecycle(service: &Arc<PaymentService>) -> lifecycle::Lifecycle {
+    let lifecycle = lifecycle::Lifecycle::default();
+    let service = service.clone();
+    lifecycle.report_deposits_once(move |id| {
+        service
+            .ledger
+            .first_deposit_report(id)
+            .unwrap_or_else(|error| {
+                crate::diagnostics::record_error(&error);
+                false
+            })
+    });
+    lifecycle
+}
 impl Engine {
     pub fn new(
         service: Arc<PaymentService>,
@@ -527,6 +618,11 @@ impl Engine {
             vouched: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
             ready_seen: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
             requote: Default::default(),
+            quote_refused: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            quoted_for: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            approval_refusals: Default::default(),
+            refused_requests: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            incompatible: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             wanted: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             asked: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             settlement_inflight: Default::default(),
@@ -541,7 +637,7 @@ impl Engine {
             ready_ids: Default::default(),
             buyer_dispatch: std::sync::Mutex::new(BuyerDispatchState::new(WANTED_PEERS)),
             refused: Default::default(),
-            lifecycle: Default::default(),
+            lifecycle: deposit_once_lifecycle(&service),
             changed: Default::default(),
             receipt_schedule: Default::default(),
             service,
@@ -684,13 +780,28 @@ impl Engine {
     }
 
     pub async fn channel(&self, peer: &str, message: Message) -> Result<Vec<Message>> {
+        self.channel_correlated(peer, message, "").await
+    }
+
+    /// [`Self::channel`] for a message whose envelope carries `quote`, the
+    /// correlation ID of the quote it answers.
+    pub async fn channel_correlated(
+        &self,
+        peer: &str,
+        message: Message,
+        quote: &str,
+    ) -> Result<Vec<Message>> {
         self.known.lock_unpoisoned().insert(peer);
         self.free_peers.lock_unpoisoned().remove(peer);
         match message {
-            Message::Hello { version, models } => self.receive_hello(peer, version, models),
+            Message::Hello { version, models } => self.receive_hello(peer, quote, version, models),
+            Message::Quote if self.incompatible_quote(peer, quote) => Ok(vec![Message::Refused {
+                model: None,
+                reason: Refusal::ProtocolVersion,
+            }]),
             Message::Quote => self.quote(peer, None).await,
             Message::Admission { terms, invoice } => {
-                self.accept_admission(peer, terms, invoice).await
+                self.accept_admission(peer, terms, invoice, quote).await
             }
             Message::Paid { id } => self.receive_paid(peer, id).await,
             Message::Settlement { id, bill } => self.receive_settlement(peer, id, bill).await,
@@ -751,8 +862,91 @@ impl Engine {
                 Ok(vec![])
             }
             Message::Unpriced { model } => self.receive_unpriced(peer, model),
+            Message::Refused { model, reason } => {
+                Ok(self.receive_refused(peer, model, reason, quote))
+            }
         }
     }
+    /// Buyer: remember why `peer` just refused to quote, for the request that
+    /// is waiting on it, and ask again on the next one.
+    fn receive_refused(
+        &self,
+        peer: &str,
+        model: Option<String>,
+        reason: Refusal,
+        quote: &str,
+    ) -> Vec<Message> {
+        let model = model.unwrap_or_default();
+        let seller = self.buy_peers.contains(peer) || self.connected.is_connected(peer);
+        if seller && model.len() <= MODEL_NAME_BYTES && quote.len() <= MAX_ADMISSION_ID_BYTES {
+            self.requote.lock_unpoisoned().insert(peer.into());
+            // Only the quote it answers takes the reason.
+            if !quote.is_empty() {
+                self.quote_refused
+                    .lock_unpoisoned()
+                    .set(&refusal_key(peer, quote, &model), reason);
+                self.changed.notify_waiters();
+            }
+        }
+        vec![]
+    }
+
+    /// Buyer: the host request `event` is about to quote `peer` as `quote`.
+    pub fn quote_sent(&self, peer: &str, quote: &str, model: &str, event: &Value) {
+        if let Some(request) = host_request(event) {
+            self.quoted_for.lock_unpoisoned().set(
+                &refusal_key(peer, quote, model),
+                QuotedFor {
+                    request: request.to_owned(),
+                    exchange: event["exchange_id"].as_str().map(str::to_owned),
+                },
+            );
+        }
+    }
+
+    /// Buyer: whether an approver's refusal already ended the request `event`
+    /// belongs to, so no seller is quoted for it again.
+    pub fn approval_ended(&self, event: &Value) -> bool {
+        host_request(event).is_some_and(|request| {
+            self.refused_requests
+                .lock_unpoisoned()
+                .get(request)
+                .is_some()
+        })
+    }
+
+    /// Buyer: an approver that refused this deposit would refuse a new one, so
+    /// the host request whose quote led here ends once the seller has been told.
+    fn hold_approval_refusal(&self, id: &str, request: Option<String>, error: &anyhow::Error) {
+        if error
+            .downcast_ref::<wallet_binding::ApprovalRefused>()
+            .is_some()
+            && let Some(request) = request
+        {
+            self.approval_refusals
+                .lock_unpoisoned()
+                .insert(id.to_owned(), request);
+        }
+    }
+
+    /// Buyer: the `DepositFailed` for `id` has left (or could not): end the
+    /// request whose refused deposit it reports.
+    pub fn deposit_failure_sent(&self, id: &str) {
+        let Some(request) = self.approval_refusals.lock_unpoisoned().remove(id) else {
+            return;
+        };
+        self.refused_requests.lock_unpoisoned().set(&request, ());
+        self.changed.notify_waiters();
+    }
+
+    /// Why `peer` refused the quote `quote` for `model`, if it did.
+    fn refused_quote(&self, peer: &str, quote: &str, model: &str) -> Option<Refusal> {
+        let refused = self.quote_refused.lock_unpoisoned();
+        [model, ""]
+            .iter()
+            .find_map(|model| refused.get(&refusal_key(peer, quote, model)).copied())
+    }
+
     /// Buyer: remember that `peer` explicitly serves `model` without pricing.
     fn receive_unpriced(&self, peer: &str, model: String) -> Result<Vec<Message>> {
         if model.len() <= MODEL_NAME_BYTES {
@@ -876,8 +1070,29 @@ impl Engine {
         Ok(replies)
     }
     /// Seller: remember the models `peer` named, for `quote`.
-    fn receive_hello(&self, peer: &str, version: u32, models: Vec<String>) -> Result<Vec<Message>> {
-        ensure!(version == 1, "unsupported channel version");
+    fn receive_hello(
+        &self,
+        peer: &str,
+        quote: &str,
+        version: u32,
+        models: Vec<String>,
+    ) -> Result<Vec<Message>> {
+        if version != 1 {
+            // Bound to the quote that follows this Hello, so a Quote of another
+            // request, or one that arrives first, never reads this verdict.
+            // A Quote carries its Hello's verdict only by this id, so an id
+            // too long to echo is ignored, and the Quote is served as before
+            // (a Quote that arrives before its Hello is served the same way).
+            if !quote.is_empty() && quote.len() <= MAX_ADMISSION_ID_BYTES {
+                self.incompatible
+                    .lock_unpoisoned()
+                    .insert(&format!("{peer}\0{quote}"));
+            }
+            return Ok(vec![Message::Refused {
+                model: None,
+                reason: Refusal::ProtocolVersion,
+            }]);
+        }
         // Hellos from one buyer can be delivered out of order, so they
         // only add: a late, smaller Hello must not shrink the scope.
         // Unpriced names stay, so pricing a model later applies.
@@ -932,6 +1147,48 @@ impl Engine {
         let _ = self.service.finish_metered(id).await;
     }
 
+    /// Publish how the final's pay call for `id` ended unresolved. Only the
+    /// invoice the ledger validated and pinned for this request counts: a
+    /// rejected one is the seller's claim, not a payment. A failing read
+    /// reports nothing and never replaces the pay call's own error.
+    fn report_final_unresolved(&self, id: &str, invoice: Option<&Invoice>, cancelled: bool) {
+        let Some(invoice) = invoice else {
+            return;
+        };
+        let ledger = &self.service.ledger;
+        if ledger.pinned_final_invoice(id).ok().flatten().as_ref() != Some(invoice) {
+            return;
+        }
+        let state = ledger
+            .request_charge_state(id, 1, &invoice.payment_hash)
+            .ok()
+            .flatten();
+        if let Some(outcome) = unresolved_outcome(state.as_deref(), cancelled) {
+            self.lifecycle.payer_final_unresolved(id, invoice, outcome);
+        }
+    }
+
+    /// Publish how the deposit's pay call ended unresolved, under the
+    /// admission's own charge for this invoice. A failing read reports nothing.
+    fn report_deposit_unresolved(
+        &self,
+        terms: &AdmissionTerms,
+        cap: u64,
+        invoice: &Invoice,
+        cancelled: bool,
+    ) {
+        let state = self
+            .service
+            .ledger
+            .request_charge_state(&terms.id, 0, &invoice.payment_hash)
+            .ok()
+            .flatten();
+        if let Some(outcome) = unresolved_outcome(state.as_deref(), cancelled) {
+            self.lifecycle
+                .payer_deposit_unresolved(terms, cap, invoice.clone(), outcome);
+        }
+    }
+
     async fn settle_buyer_bill(&self, id: String, bill: FinalBill) -> Result<Option<Message>> {
         if !self
             .settlement_inflight
@@ -945,16 +1202,29 @@ impl Engine {
             id: id.clone(),
         };
         let final_invoice = bill.invoice.clone();
-        let settled = self
-            .service
-            .settle_final(SettleFinalRequest {
-                request_id: id.clone(),
-                usage: Some(bill.usage),
-                bill_msat: Some(bill.bill_msat),
-                deposit_applied_msat: bill.deposit_msat.min(bill.bill_msat),
-                invoice: bill.invoice,
-            })
-            .await?;
+        let cancel = CancelReport::new(|| {
+            self.report_final_unresolved(&id, final_invoice.as_ref(), true);
+        });
+        let settled = mesh_llm_payments::payment_ids::EXCHANGE_ID
+            .scope(
+                self.lifecycle.payer_exchange_id(&id),
+                self.service.settle_final(SettleFinalRequest {
+                    request_id: id.clone(),
+                    usage: Some(bill.usage),
+                    bill_msat: Some(bill.bill_msat),
+                    deposit_applied_msat: bill.deposit_msat.min(bill.bill_msat),
+                    invoice: bill.invoice,
+                }),
+            )
+            .await;
+        cancel.disarm();
+        let settled = match settled {
+            Ok(settled) => settled,
+            Err(error) => {
+                self.report_final_unresolved(&id, final_invoice.as_ref(), false);
+                return Err(error);
+            }
+        };
         self.lifecycle.payer_settled(
             &id,
             final_invoice.as_ref(),
@@ -1126,6 +1396,7 @@ impl Engine {
         peer: &str,
         terms: AdmissionTerms,
         invoice: Option<Invoice>,
+        quote: &str,
     ) -> Result<Vec<Message>> {
         // Only a seller this node quoted may be admitted: an unsolicited
         // admission from any other peer never reaches the wallet.
@@ -1223,19 +1494,33 @@ impl Engine {
         };
         {
             let hash = invoice.payment_hash.clone();
-            match self
-                .service
-                .pay_deposit(PayDepositRequest {
-                    request_id: terms.id.clone(),
-                    invoice: invoice.clone(),
-                })
-                .await
-            {
+            let cancel = CancelReport::new(|| {
+                self.report_deposit_unresolved(&terms, cap, &invoice, true);
+            });
+            let quoted = self
+                .quoted_for
+                .lock_unpoisoned()
+                .get(&refusal_key(peer, quote, &terms.model))
+                .cloned();
+            let (request, exchange) =
+                quoted.map_or((None, None), |q| (Some(q.request), q.exchange));
+            let paid = mesh_llm_payments::payment_ids::EXCHANGE_ID
+                .scope(
+                    exchange,
+                    self.service.pay_deposit(PayDepositRequest {
+                        request_id: terms.id.clone(),
+                        invoice: invoice.clone(),
+                    }),
+                )
+                .await;
+            cancel.disarm();
+            match paid {
                 Ok(payment) => {
                     self.lifecycle
                         .payer_admitted(&terms, cap, Some((invoice, Some(payment))))
                 }
                 Err(error) => {
+                    self.report_deposit_unresolved(&terms, cap, &invoice, false);
                     // Only a charge the ledger closed as failed is retried with a
                     // fresh invoice; an unresolved one may still settle and must
                     // never be paid twice.
@@ -1249,6 +1534,7 @@ impl Engine {
                         return Err(error);
                     }
                     self.release_buyer_admission(peer, &terms.model, &terms.id);
+                    self.hold_approval_refusal(&terms.id, request, &error);
                     crate::diagnostics::record_error(
                         &error.context("deposit failed; quoting again"),
                     );
@@ -1338,6 +1624,41 @@ impl Engine {
             })
             .await;
         matches!(budget.intent, PaymentIntent::AllowPaid { .. }) && budget.available_msat > 0
+    }
+    /// Whether ticket `id` may be spent although `buyer_enabled` says nothing
+    /// is left: the policy still buys from `peer`, and what used the budget up
+    /// is this ticket's own deposit.
+    async fn paid_for(&self, peer: &str, id: &str) -> bool {
+        if !self.buy_peers.is_empty() && !self.buy_peers.contains(peer) {
+            return false;
+        }
+        let budget = self
+            .service
+            .routing_budget(RoutingBudgetRequest {
+                request_intent: None,
+            })
+            .await;
+        matches!(budget.intent, PaymentIntent::AllowPaid { .. })
+            && self
+                .service
+                .ledger
+                .budget_covers_deposit(id, mesh_llm_wallet::now_ms())
+                .unwrap_or(false)
+    }
+    /// Whether a ready ticket for `key` is one `paid_for` lets through.
+    async fn holds_paid_ticket(&self, key: &(String, String)) -> bool {
+        let ids: Vec<String> = self
+            .ready_ids
+            .lock_unpoisoned()
+            .get(key)
+            .map(|queue| queue.iter().cloned().collect())
+            .unwrap_or_default();
+        for id in ids {
+            if self.paid_for(&key.0, &id).await {
+                return true;
+            }
+        }
+        false
     }
     /// The most one admission with `peer` may cost, or why it is refused. The
     /// seller's rates are bounded by the model's configured ceiling when there
@@ -1724,6 +2045,27 @@ impl Engine {
         }
         Ok(Some(parsed))
     }
+    /// The admission of the ready ticket `peer` paid a deposit for, if any.
+    fn paid_outstanding_admission(&self, peer: &str, model: &str) -> Result<Option<Message>> {
+        let Some((_, true, Some(saved))) = self.tickets.outstanding_ticket(peer, model)? else {
+            return Ok(None);
+        };
+        let admission = serde_json::from_str(&saved)?;
+        Ok(
+            matches!(&admission, Message::Admission { terms, .. } if terms.deposit_msat > 0)
+                .then_some(admission),
+        )
+    }
+    /// Whether the Hello sent with `quote` named a protocol this seller does
+    /// not speak.
+    fn incompatible_quote(&self, peer: &str, quote: &str) -> bool {
+        !quote.is_empty()
+            && quote.len() <= MAX_ADMISSION_ID_BYTES
+            && self
+                .incompatible
+                .lock_unpoisoned()
+                .contains(&format!("{peer}\0{quote}"))
+    }
     async fn quote(&self, peer: &str, only: Option<&str>) -> Result<Vec<Message>> {
         let _quote = self.quote_lock(peer).await;
         let mut replies = vec![];
@@ -1733,10 +2075,30 @@ impl Engine {
             .get(peer)
             .map(|models| models.map.keys().cloned().collect());
         let pricing = self.service.ledger.pricing()?;
+        let in_scope = |model: &String| match only {
+            Some(only) => only == model,
+            None => wanted.as_ref().is_none_or(|w| w.contains(model)),
+        };
+        // A buyer at the strike limit gets the reason and no new ticket, nor an
+        // unpaid outstanding one, which paying would not get served. A ticket
+        // whose deposit is paid is sent again: the gate waits for the finals
+        // before serving it (`gate_wait`). The check waits out settlement grace, so it is skipped when
+        // only free models were asked.
+        let blocked = pricing.keys().any(&in_scope)
+            && self.service.settled_strikes(peer).await?
+                >= mesh_llm_payments::ledger::metered::STRIKE_LIMIT;
         for (model, pricing) in &pricing {
-            if only.is_some_and(|only| only != model)
-                || (only.is_none() && wanted.as_ref().is_some_and(|w| !w.contains(model)))
-            {
+            if !in_scope(model) {
+                continue;
+            }
+            if blocked {
+                replies.push(match self.paid_outstanding_admission(peer, model)? {
+                    Some(paid) => paid,
+                    None => Message::Refused {
+                        model: Some(model.clone()),
+                        reason: Refusal::DebtBlocked,
+                    },
+                });
                 continue;
             }
             if let Some(replayed) = self
@@ -1753,7 +2115,7 @@ impl Engine {
             }
 
             let id = uuid::Uuid::new_v4().to_string();
-            let admission = self
+            let admission = match self
                 .service
                 .serve_admit(ServeAdmitRequest {
                     billing_revision: BillingRevision::V3,
@@ -1762,7 +2124,18 @@ impl Engine {
                     model: model.clone(),
                     pricing: pricing.clone(),
                 })
-                .await?;
+                .await
+            {
+                Ok(admission) => admission,
+                Err(error) => {
+                    crate::diagnostics::record_error(&error);
+                    replies.push(Message::Refused {
+                        model: Some(model.clone()),
+                        reason: Refusal::AdmissionRefused,
+                    });
+                    continue;
+                }
+            };
             let (deposit_msat, min_payment_msat, invoice) = match admission {
                 ServeAdmitResponse::Deposit {
                     invoice,
@@ -1776,7 +2149,13 @@ impl Engine {
                 ServeAdmitResponse::Admitted {
                     min_payment_msat, ..
                 } => (0, min_payment_msat, None),
-                ServeAdmitResponse::Blocked { .. } => break,
+                ServeAdmitResponse::Blocked { .. } => {
+                    replies.push(Message::Refused {
+                        model: Some(model.clone()),
+                        reason: Refusal::DebtBlocked,
+                    });
+                    continue;
+                }
                 _ => continue,
             };
             self.tickets.insert(&id, peer, model)?;
@@ -1848,16 +2227,46 @@ impl Engine {
             return None;
         }
         let key = (peer.to_owned(), model.to_owned());
+        if self.holds_paid_ticket(&key).await {
+            return None;
+        }
         if self.buyer_ready.lock_unpoisoned().contains(&key)
             || self
                 .service
                 .ledger
-                .has_open_metered_admission(peer, model)
+                .has_unfinished_metered_admission(peer, model)
                 .unwrap_or(true)
         {
             return Some(payment_required());
         }
         Some(OpenAiExchangeDecision::default())
+    }
+    /// Ticket `id` stays unspent because `exchange` was refused: report its paid
+    /// deposit there.
+    fn report_refused(&self, id: &str, exchange: Option<&str>, peer: &str, attempt: Option<u64>) {
+        if let Some(exchange) = exchange {
+            self.lifecycle
+                .payer_deposit_refused(id, exchange, Some(peer), attempt);
+        }
+    }
+    /// `report_refused` for a route refused before any claim: the ticket it
+    /// would have spent is the first open one ready for `peer` and `model`.
+    pub fn report_refused_route(
+        &self,
+        peer: &str,
+        model: &str,
+        exchange: Option<&str>,
+        attempt: Option<u64>,
+    ) {
+        let ids: Vec<String> = self
+            .ready_ids
+            .lock_unpoisoned()
+            .get(&(peer.to_owned(), model.to_owned()))
+            .map(|queue| queue.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Some(id) = ids.into_iter().find(|id| self.ticket_open(id)) {
+            self.report_refused(&id, exchange, peer, attempt);
+        }
     }
     /// Remember that `key`'s seller rates were refused, unless the record is
     /// full or the model name is implausibly long (a seller can send any name).
@@ -2004,6 +2413,14 @@ impl Engine {
             ..Default::default()
         }
     }
+    #[cfg(test)]
+    fn ready_ticket_count(&self, peer: &str, model: &str) -> usize {
+        self.ready_ids
+            .lock_unpoisoned()
+            .get(&(peer.to_owned(), model.to_owned()))
+            .map_or(0, VecDeque::len)
+    }
+
     fn pop_ready_ticket(&self, key: &(String, String)) -> Option<String> {
         loop {
             let id = {
@@ -2016,23 +2433,16 @@ impl Engine {
                 }
                 id
             };
-            let still_open = self
-                .service
-                .ledger
-                .request_state(&id)
-                .ok()
-                .flatten()
-                .as_deref()
-                == Some("approved")
-                && !self
-                    .service
-                    .ledger
-                    .is_metered_dispatched(&id)
-                    .unwrap_or(false);
-            if still_open {
+            if self.ticket_open(&id) {
                 return Some(id);
             }
         }
+    }
+    /// Whether ticket `id` can still be spent.
+    fn ticket_open(&self, id: &str) -> bool {
+        let ledger = &self.service.ledger;
+        ledger.request_state(id).ok().flatten().as_deref() == Some("approved")
+            && !ledger.is_metered_dispatched(id).unwrap_or(false)
     }
     fn push_ready_ticket_front(&self, key: (String, String), id: String) {
         self.ready_ids
@@ -2077,7 +2487,7 @@ impl Engine {
         attempt: Option<u64>,
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
-        self.buyer_wait_inner(peer, model, exchange, attempt, None, deadline)
+        self.buyer_wait_inner(peer, model, exchange, attempt, None, (None, None), deadline)
             .await
     }
     /// [`Self::buyer_wait`] driven directly by a `backend_selected` host event,
@@ -2090,6 +2500,20 @@ impl Engine {
         event: &Value,
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
+        self.buyer_wait_for_quote(peer, model, event, None, deadline)
+            .await
+    }
+
+    /// [`Self::buyer_wait_for_event`] for a request that asked the seller for
+    /// a quote named `quote`: a refusal of that quote ends the wait.
+    pub async fn buyer_wait_for_quote(
+        &self,
+        peer: &str,
+        model: &str,
+        event: &Value,
+        quote: Option<&str>,
+        deadline: std::time::Duration,
+    ) -> Result<OpenAiExchangeDecision> {
         let exchange = event["exchange_id"].as_str();
         let attempt = event["attempt"].as_u64();
         let audit = (event["receipt_audit"].as_str() == Some("pending")).then(|| {
@@ -2098,9 +2522,13 @@ impl Engine {
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
         });
-        self.buyer_wait_inner(peer, model, exchange, attempt, audit, deadline)
+        let names = (quote, host_request(event));
+        self.buyer_wait_inner(peer, model, exchange, attempt, audit, names, deadline)
             .await
     }
+    // One wait loop shared by the hook, the tests and the quote-aware wait;
+    // each argument is a distinct input of the request being waited for.
+    #[allow(clippy::too_many_arguments)]
     async fn buyer_wait_inner(
         &self,
         peer: &str,
@@ -2108,10 +2536,21 @@ impl Engine {
         exchange: Option<&str>,
         attempt: Option<u64>,
         audit_attempt_id: Option<Option<String>>,
+        (quote, request): (Option<&str>, Option<&str>),
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
-        ensure!(self.buyer_enabled(peer).await, "seller not authorized");
         let key = (peer.to_owned(), model.to_owned());
+        ensure!(
+            self.buy_peers.is_empty() || self.buy_peers.contains(peer),
+            "seller not authorized"
+        );
+        // Nothing left to spend, such as the one paid ticket another request
+        // took: refuse payment, so the host tries the next seller.
+        if !self.buyer_enabled(peer).await && !self.holds_paid_ticket(&key).await {
+            // The budget may have run out since the route was selected.
+            self.report_refused_route(peer, model, exchange, attempt);
+            return Ok(payment_required());
+        }
         let start = tokio::time::Instant::now();
         let until = start + deadline;
         loop {
@@ -2128,13 +2567,37 @@ impl Engine {
                 return Ok(payment_required());
             }
             if let Some(refusal) = self.rate_refusal(peer, model)? {
+                self.report_refused_route(peer, model, exchange, attempt);
                 return Ok(refusal);
             }
+            // A seller's refusal of this request's own quote ends it before any
+            // ticket is claimed or dispatch marker written.
+            if let Some(reason) = quote.and_then(|quote| self.refused_quote(peer, quote, model)) {
+                if let Some(exchange) = exchange {
+                    self.lifecycle
+                        .payer_refused(exchange, Some(peer), attempt, reason);
+                }
+                self.report_refused_route(peer, model, exchange, attempt);
+                return Ok(payment_required());
+            }
+            // An approver's refusal ends the host request: no ticket, even one a
+            // later request paid for, is spent on it. A free seller still is.
+            // The claim is made under the refusals' lock, so none can land
+            // between the check and the claim.
             let epoch = self.connected.epoch(peer);
-            if let Some(id) = self.pop_ready_ticket(&key) {
+            let (ended, claimed) = {
+                let refused = self.refused_requests.lock_unpoisoned();
+                let ended = request.is_some_and(|r| refused.get(r).is_some());
+                (
+                    ended,
+                    (!ended).then(|| self.pop_ready_ticket(&key)).flatten(),
+                )
+            };
+            if let Some(id) = claimed {
                 // The policy may have changed while this request waited for
                 // Ready: claim the ticket only if buying is still permitted.
-                if !self.buyer_enabled(peer).await {
+                if !self.buyer_enabled(peer).await && !self.paid_for(peer, &id).await {
+                    self.report_refused(&id, exchange, peer, attempt);
                     self.return_ready_ticket(key, id, epoch);
                     return Ok(payment_required());
                 }
@@ -2143,6 +2606,7 @@ impl Engine {
                 // arrives meanwhile cannot slip past it.
                 let refusal = self.ready_refusal(peer, model, &id);
                 if !matches!(refusal, Ok(None)) {
+                    self.report_refused(&id, exchange, peer, attempt);
                     self.return_ready_ticket(key, id, epoch);
                     return refusal.map(|refusal| refusal.unwrap_or_else(payment_required));
                 }
@@ -2213,6 +2677,9 @@ impl Engine {
                 && self.is_free_peer_cached(peer)
             {
                 return Ok(OpenAiExchangeDecision::default());
+            }
+            if ended {
+                return Ok(payment_required());
             }
             let probing_unknown =
                 !self.buy_peers.contains(peer) && !self.known.lock_unpoisoned().contains(peer);
