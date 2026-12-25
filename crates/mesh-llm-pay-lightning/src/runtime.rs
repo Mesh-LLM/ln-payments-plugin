@@ -444,19 +444,10 @@ async fn run_with_setup(
                     && let Some(peer) = event["target_peer_id"].as_str()
                 {
                     let model = event["model"].as_str().unwrap_or_default();
-                    let exchange = event["exchange_id"].as_str();
-                    let attempt = event["attempt"].as_u64();
-                    if let Some(decision) = engine.buyer_refusal(peer, model).await {
-                        engine.report_refused_route(peer, model, exchange, attempt);
-                        return Ok(decision);
-                    }
-                    // Rates already refused above the ceiling: answer at once,
-                    // before any quote or deposit.
-                    if let Some(decision) = engine
-                        .rate_refusal(peer, model)
+                    if let Some(decision) = route_refusal(&engine, peer, model, &event)
+                        .await
                         .map_err(|error| internal_hook_error(&event, error))?
                     {
-                        engine.report_refused_route(peer, model, exchange, attempt);
                         return Ok(decision);
                     }
                     let result = buyer_dispatch(&engine, peer, &event, &mut context).await;
@@ -480,6 +471,29 @@ async fn run_with_setup(
             })
         });
     PluginRuntime::run(plugin).await
+}
+
+/// The answer to a route refused before any quote: no budget to pay with, or
+/// rates above the ceiling. A paid ticket it leaves unspent is reported.
+async fn route_refusal(
+    engine: &Engine,
+    peer: &str,
+    model: &str,
+    event: &serde_json::Value,
+) -> Result<Option<mesh_llm_plugin::openai_exchange::OpenAiExchangeDecision>> {
+    let decision = match engine.buyer_refusal(peer, model).await {
+        Some(decision) => Some(decision),
+        None => engine.rate_refusal(peer, model)?,
+    };
+    if decision.is_some() {
+        engine.report_refused_route(
+            peer,
+            model,
+            event["exchange_id"].as_str(),
+            event["attempt"].as_u64(),
+        );
+    }
+    Ok(decision)
 }
 
 /// The channel a buyer's hook asks its seller on: the plugin context, or a

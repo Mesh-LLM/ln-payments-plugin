@@ -6902,7 +6902,7 @@ fn selected(f: &Fixture, request: &str, quote: &str) -> Value {
     event
 }
 
-async fn wait_for(
+async fn wait_quoted(
     f: &Fixture,
     event: &Value,
     quote: &str,
@@ -6943,12 +6943,12 @@ async fn an_approval_refused_deposit_ends_only_its_host_request() {
     // Until the seller has been told, the request keeps waiting.
     let limit = std::time::Duration::from_millis(1000);
     assert!(!f.buyer.approval_ended(&first));
-    assert!(wait_for(&f, &first, "q1", 100).await.1 >= std::time::Duration::from_millis(100));
+    assert!(wait_quoted(&f, &first, "q1", 100).await.1 >= std::time::Duration::from_millis(100));
 
     let waiting = async {
         tokio::join!(
-            wait_for(&f, &first, "q1", 1000),
-            wait_for(&f, &second, "q2", 1000)
+            wait_quoted(&f, &first, "q1", 1000),
+            wait_quoted(&f, &second, "q2", 1000)
         )
     };
     let tell = async {
@@ -7001,8 +7001,8 @@ async fn an_ended_request_leaves_a_ready_ticket_to_the_next() {
     // The refusal lands first; a ticket is paid afterwards.
     f.buyer.refused_requests.lock_unpoisoned().set("first", ());
     ready_ticket(&f).await;
-    assert_eq!(wait_for(&f, &first, "q1", 1000).await.0, Decision::Deny);
-    let (decision, _) = wait_for(&f, &second, "q2", 1000).await;
+    assert_eq!(wait_quoted(&f, &first, "q1", 1000).await.0, Decision::Deny);
+    let (decision, _) = wait_quoted(&f, &second, "q2", 1000).await;
     assert_eq!(decision, Decision::Abstain);
 }
 
@@ -7014,7 +7014,7 @@ async fn another_refused_deposit_leaves_the_request_waiting() {
     assert!(matches!(&replies[..], [Message::DepositFailed { .. }]));
     f.buyer.deposit_failure_sent(&id);
     assert!(!f.buyer.approval_ended(&event));
-    assert!(wait_for(&f, &event, "q1", 500).await.1 >= std::time::Duration::from_millis(500));
+    assert!(wait_quoted(&f, &event, "q1", 500).await.1 >= std::time::Duration::from_millis(500));
 }
 
 #[tokio::test]
