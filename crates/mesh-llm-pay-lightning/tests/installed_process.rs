@@ -26,11 +26,12 @@ fn install(root: &Path) -> PathBuf {
         .unwrap();
     tar.into_inner().unwrap().finish().unwrap();
     let options = PluginInstallOptions {
-        bundled_plugins_dir: None,
         store_root: root.join("store"),
         install_root: root.join("installed"),
         catalog_url: "http://unused.invalid".into(),
         target: PluginTarget::current().unwrap(),
+        // The MeshLLM release of the pinned SDK revision.
+        host_version: "0.81.0".into(),
     };
     let outcome =
         install_plugin_archive("pay-lightning", "0.1.0", &archive, &options, &mut |_| {}).unwrap();
@@ -154,4 +155,45 @@ async fn installed_mock_handshakes_and_restarts_offline() {
             .success()
     );
     assert!(!root.path().join(".mesh-llm").exists());
+}
+
+/// The plugin itself, started over a seller's state, names the unused ticket it
+/// drops on the payment channel.
+#[tokio::test]
+async fn a_restarted_plugin_tells_the_buyer_on_the_channel() {
+    let root = tempfile::Builder::new()
+        .prefix("pay-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let binary = install(root.path());
+    let state = root.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let tickets = rusqlite::Connection::open(state.join("plugin-tickets.sqlite")).unwrap();
+    tickets
+        .execute_batch(
+            "CREATE TABLE tickets(id TEXT PRIMARY KEY, peer TEXT NOT NULL, model TEXT NOT NULL,
+                ready INTEGER NOT NULL DEFAULT 0, exchange TEXT UNIQUE, admission TEXT);
+             INSERT INTO tickets(id,peer,model,ready) VALUES ('ticket','buyer','model',1);",
+        )
+        .unwrap();
+    drop(tickets);
+    let (_child, mut stream) = launch(&binary, root.path()).await;
+    verify_unopened(&mut stream).await;
+    let message = timeout(Duration::from_secs(10), async {
+        loop {
+            let envelope = read_envelope(&mut stream).await.unwrap();
+            if let Some(Payload::ChannelMessage(message)) = envelope.payload {
+                break message;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(message.target_peer_id, "buyer");
+    assert_eq!(message.channel, "pay.ln.v1");
+    let body: serde_json::Value = serde_json::from_slice(&message.body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"type": "abandoned", "id": "ticket"})
+    );
 }
