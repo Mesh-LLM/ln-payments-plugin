@@ -842,7 +842,6 @@ impl Engine {
             }
         }
     }
-    /// Buyer: remember that `peer` explicitly serves `model` without pricing.
     /// Buyer: remember why `peer` just refused to quote, for the request that
     /// is waiting on it, and ask again on the next one.
     fn receive_refused(
@@ -875,6 +874,7 @@ impl Engine {
             .find_map(|model| refused.get(&refusal_key(peer, quote, model)).copied())
     }
 
+    /// Buyer: remember that `peer` explicitly serves `model` without pricing.
     fn receive_unpriced(&self, peer: &str, model: String) -> Result<Vec<Message>> {
         if model.len() <= MODEL_NAME_BYTES {
             let now = std::time::Instant::now();
@@ -1959,6 +1959,17 @@ impl Engine {
         }
         Ok(Some(parsed))
     }
+    /// The admission of the ready ticket `peer` paid a deposit for, if any.
+    fn paid_outstanding_admission(&self, peer: &str, model: &str) -> Result<Option<Message>> {
+        let Some((_, true, Some(saved))) = self.tickets.outstanding_ticket(peer, model)? else {
+            return Ok(None);
+        };
+        let admission = serde_json::from_str(&saved)?;
+        Ok(
+            matches!(&admission, Message::Admission { terms, .. } if terms.deposit_msat > 0)
+                .then_some(admission),
+        )
+    }
     /// Whether the Hello sent with `quote` named a protocol this seller does
     /// not speak.
     fn incompatible_quote(&self, peer: &str, quote: &str) -> bool {
@@ -1982,9 +1993,10 @@ impl Engine {
             Some(only) => only == model,
             None => wanted.as_ref().is_none_or(|w| w.contains(model)),
         };
-        // A buyer at the strike limit gets the reason and no ticket, not even
-        // an outstanding one: the gate would refuse it, so paying it is a
-        // loss. The check waits out settlement grace, so it is skipped when
+        // A buyer at the strike limit gets the reason and no new ticket, nor an
+        // unpaid outstanding one, which paying would not get served. A ticket
+        // whose deposit is paid is sent again: the gate waits for the finals
+        // before serving it (`gate_wait`). The check waits out settlement grace, so it is skipped when
         // only free models were asked.
         let blocked = pricing.keys().any(&in_scope)
             && self.service.settled_strikes(peer).await?
@@ -1994,9 +2006,12 @@ impl Engine {
                 continue;
             }
             if blocked {
-                replies.push(Message::Refused {
-                    model: Some(model.clone()),
-                    reason: Refusal::DebtBlocked,
+                replies.push(match self.paid_outstanding_admission(peer, model)? {
+                    Some(paid) => paid,
+                    None => Message::Refused {
+                        model: Some(model.clone()),
+                        reason: Refusal::DebtBlocked,
+                    },
                 });
                 continue;
             }
@@ -2475,6 +2490,7 @@ impl Engine {
                     self.lifecycle
                         .payer_refused(exchange, Some(peer), attempt, reason);
                 }
+                self.report_refused_route(peer, model, exchange, attempt);
                 return Ok(payment_required());
             }
             let epoch = self.connected.epoch(peer);

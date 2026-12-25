@@ -6453,6 +6453,60 @@ fn assert_refused(
     assert_eq!(events[0].target_peer_id.as_deref(), Some("seller"));
 }
 
+/// A buyer at the strike limit that already paid a deposit is sent that ticket
+/// again, at no new payment; the gate still holds it for the finals.
+#[tokio::test]
+async fn a_debt_blocked_buyer_is_sent_the_ticket_it_paid_a_deposit_for() {
+    let mut f = Fixture::new();
+    let model = "zzz-paid";
+    f.seller
+        .service
+        .ledger
+        .set_pricing(model, Some(&price()))
+        .unwrap();
+    f.buyer.buying.insert(model.into(), price());
+    f.buyer.ask("seller", model);
+    // A first quote offers both models; only the second one's deposit is paid.
+    let paid_admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m, Message::Admission { terms, .. } if terms.model == model))
+        .unwrap();
+    let Message::Admission { ref terms, .. } = paid_admission else {
+        panic!("not admission")
+    };
+    assert!(terms.deposit_msat > 0);
+    let id = terms.id.clone();
+    let paid = f
+        .buyer
+        .channel("seller", paid_admission)
+        .await
+        .unwrap()
+        .remove(0);
+    f.seller.channel("buyer", paid).await.unwrap();
+    seed_warm_standing(&f).await;
+    let _withheld = issue_unpaid_finals(&f).await;
+    let sends = f.network.sends.load(Ordering::SeqCst);
+    let replayed = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m, Message::Admission { terms, .. } if terms.id == id))
+        .expect("the paid ticket is sent again");
+    let again = f.buyer.channel("seller", replayed).await.unwrap().remove(0);
+    let ready = f.seller.channel("buyer", again).await.unwrap();
+    assert!(matches!(&ready[..], [Message::Ready { id: ready }] if ready == &id));
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), sends);
+    let mut blocked = gate("blocked", "buyer");
+    blocked["model"] = json!(model);
+    assert_eq!(f.seller.gate(&blocked).unwrap().status, Some(402));
+}
+
 /// A seller at the strike limit refuses the buyer's own quote through the
 /// real hook handshake: the request gets its 402 at once, with the reason and
 /// no payment, even though the buyer held a ticket it could have claimed.
@@ -6499,7 +6553,7 @@ async fn a_debt_block_reaches_the_buyer_with_its_reason_and_pays_nothing() {
 
 /// The seller's refusal of this request's quote comes before any ticket is
 /// claimed: a ready ticket stays ready, no dispatch is recorded, and nothing
-/// is paid or published but the refusal.
+/// is paid.
 #[tokio::test]
 async fn a_known_refusal_is_answered_before_a_ready_ticket_is_claimed() {
     let f = Fixture::new();
@@ -6533,7 +6587,16 @@ async fn a_known_refusal_is_answered_before_a_ready_ticket_is_claimed() {
         .await
         .unwrap();
     assert_eq!(decision.status, Some(402));
-    assert_eq!(phases(&mut events), ["refused"]);
+    // The kept ticket's deposit is paid, so it is reported under this exchange.
+    assert_eq!(
+        phases(&mut events),
+        [
+            "refused",
+            "terms_accepted",
+            "input_invoice_issued",
+            "input_settlement_observed"
+        ]
+    );
     assert!(!f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
     assert_eq!(f.buyer.ready_ticket_count("seller", "model"), 1);
     assert_eq!(f.network.sends.load(Ordering::SeqCst), sends);
