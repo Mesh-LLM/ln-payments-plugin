@@ -1897,6 +1897,46 @@ impl Engine {
         }
         Some(OpenAiExchangeDecision::default())
     }
+    /// Whether `exchange` is the one that reports ticket `id`'s deposit: the
+    /// first to take it, by refusing or by dispatching.
+    fn owns_deposit_report(&self, id: &str, exchange: &str, attempt: Option<u64>) -> bool {
+        let owner = serde_json::json!({"exchange_id": exchange, "attempt": attempt});
+        self.service
+            .ledger
+            .claim_deposit_report(id, &owner.to_string())
+            .unwrap_or_else(|error| {
+                crate::diagnostics::record_error(&error);
+                false
+            })
+    }
+    /// Ticket `id` stays unspent because `exchange` was refused: report its paid
+    /// deposit there.
+    fn report_refused(&self, id: &str, exchange: Option<&str>, peer: &str, attempt: Option<u64>) {
+        if let Some(exchange) = exchange
+            && self.owns_deposit_report(id, exchange, attempt)
+        {
+            self.lifecycle
+                .payer_refused(id, exchange, Some(peer), attempt);
+        }
+    }
+    /// `report_refused` for a route refused before any claim: the ticket it
+    /// would have spent is the one ready for `peer` and `model`.
+    pub fn report_refused_route(
+        &self,
+        peer: &str,
+        model: &str,
+        exchange: Option<&str>,
+        attempt: Option<u64>,
+    ) {
+        let id = self
+            .ready_ids
+            .lock_unpoisoned()
+            .get(&(peer.to_owned(), model.to_owned()))
+            .and_then(|queue| queue.front().cloned());
+        if let Some(id) = id {
+            self.report_refused(&id, exchange, peer, attempt);
+        }
+    }
     /// Remember that `key`'s seller rates were refused, unless the record is
     /// full or the model name is implausibly long (a seller can send any name).
     /// An existing entry is always refreshed.
@@ -2174,6 +2214,7 @@ impl Engine {
                 return Ok(payment_required());
             }
             if let Some(refusal) = self.rate_refusal(peer, model)? {
+                self.report_refused_route(peer, model, exchange, attempt);
                 return Ok(refusal);
             }
             let epoch = self.connected.epoch(peer);
@@ -2181,6 +2222,7 @@ impl Engine {
                 // The policy may have changed while this request waited for
                 // Ready: claim the ticket only if buying is still permitted.
                 if !self.buyer_enabled(peer).await && !self.paid_for(peer, &id).await {
+                    self.report_refused(&id, exchange, peer, attempt);
                     self.return_ready_ticket(key, id, epoch);
                     return Ok(payment_required());
                 }
@@ -2189,6 +2231,7 @@ impl Engine {
                 // arrives meanwhile cannot slip past it.
                 let refusal = self.ready_refusal(peer, model, &id);
                 if !matches!(refusal, Ok(None)) {
+                    self.report_refused(&id, exchange, peer, attempt);
                     self.return_ready_ticket(key, id, epoch);
                     return refusal.map(|refusal| refusal.unwrap_or_else(payment_required));
                 }
@@ -2235,6 +2278,9 @@ impl Engine {
                                     .audit_by_exchange
                                     .touch(exchange, Vec::new)
                                     .push(id.clone());
+                            }
+                            if !self.owns_deposit_report(&id, exchange, attempt) {
+                                self.lifecycle.payer_deposit_reported(&id);
                             }
                             self.lifecycle
                                 .payer_dispatched(&id, exchange, Some(peer), attempt);

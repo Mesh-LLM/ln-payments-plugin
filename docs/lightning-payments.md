@@ -1041,6 +1041,12 @@ settlement event can arrive after output or even after `final_accounted`,
 because the deposit payment runs concurrently with the exchange. Recovery
 emits no events.
 
+When the buyer refuses an exchange while holding a ticket whose deposit
+succeeded, that exchange reports `terms_accepted` and the two deposit events,
+because the money has moved; the exchange that later spends the ticket reports
+no deposit. A restart does not report it again. It can lose events still
+queued, and the seller reports nothing for a ticket that never reached it.
+
 The terms digest is lowercase SHA-256 over checked JCS JSON using the existing
 host `request_body_digest` helper, applied to the object containing exactly
 `exchange_id`, `model`, `pricing`, and `deposit_msat`: the

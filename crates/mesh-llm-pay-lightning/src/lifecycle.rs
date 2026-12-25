@@ -520,6 +520,10 @@ enum PayerState {
 struct PayerLifecycle {
     active: BoundedMap<PayerState>,
     closed: BoundedMap<()>,
+    /// Exchanges that refused an admission before its deposit result was in.
+    refused: BoundedMap<PayerDispatch>,
+    /// Admissions whose deposit another exchange reports.
+    reported: BoundedMap<()>,
 }
 
 fn payer_dispatch_events(exchange: &Exchange, admission: &PayerAdmission) -> Vec<Option<Event>> {
@@ -528,6 +532,29 @@ fn payer_dispatch_events(exchange: &Exchange, admission: &PayerAdmission) -> Vec
         events.push(exchange.invoice(0, invoice));
         events.extend(payment.iter().map(|payment| exchange.settled(0, payment)));
     }
+    events
+}
+
+/// The events of a paid deposit whose admission `refused` turned away, marking
+/// it published. None for a deposit not known to have succeeded.
+fn refused_events(refused: &PayerDispatch, admission: &mut PayerAdmission) -> Vec<Option<Event>> {
+    let paid = matches!(
+        &admission.deposit,
+        Some((_, Some(payment))) if payment.status == PaymentStatus::Succeeded
+    );
+    let exchange = Exchange::with_target(
+        Role::Payer,
+        &refused.exchange_id,
+        &admission.terms,
+        refused.target_peer_id.clone(),
+        refused.attempt,
+    );
+    let Some(exchange) = exchange.filter(|_| paid) else {
+        return Vec::new();
+    };
+    let events = payer_dispatch_events(&exchange, admission);
+    admission.deposit = None;
+    admission.deposit_published = true;
     events
 }
 
@@ -723,6 +750,13 @@ impl Lifecycle {
             if payer.closed.contains_key(&terms.id) {
                 return;
             }
+            if let Some(refused) = payer.refused.remove(&terms.id) {
+                events.extend(refused_events(&refused, &mut admission));
+            }
+            if payer.reported.contains_key(&terms.id) {
+                admission.deposit = None;
+                admission.deposit_published = true;
+            }
             match payer.active.remove(&terms.id) {
                 None => {
                     payer
@@ -772,6 +806,49 @@ impl Lifecycle {
             }
         }
         self.emit(events);
+    }
+
+    /// Payer: the buyer refused `exchange_id` while holding admission `id`,
+    /// whose deposit is paid. The money moved, so report it there, once.
+    pub fn payer_refused(
+        &self,
+        id: &str,
+        exchange_id: &str,
+        target_peer_id: Option<&str>,
+        attempt: Option<u64>,
+    ) {
+        let refused = PayerDispatch {
+            exchange_id: exchange_id.into(),
+            target_peer_id: target_peer_id.map(str::to_owned),
+            attempt,
+        };
+        let mut events = Vec::new();
+        {
+            let mut payer = lock_unpoisoned(&self.payer);
+            if payer.closed.contains_key(id) {
+                return;
+            }
+            match payer.active.remove(id) {
+                Some(PayerState::Admitted(mut admission)) => {
+                    events.extend(refused_events(&refused, &mut admission));
+                    payer.active.insert(id, PayerState::Admitted(admission));
+                }
+                Some(state) => payer.active.insert(id, state),
+                None => payer.refused.insert(id, refused),
+            }
+        }
+        self.emit(events);
+    }
+
+    /// Payer: another exchange reports admission `id`'s deposit.
+    pub fn payer_deposit_reported(&self, id: &str) {
+        let mut payer = lock_unpoisoned(&self.payer);
+        payer.reported.insert(id, ());
+        if let Some(PayerState::Admitted(mut admission)) = payer.active.remove(id) {
+            admission.deposit = None;
+            admission.deposit_published = true;
+            payer.active.insert(id, PayerState::Admitted(admission));
+        }
     }
 
     /// Payer: admission `id` is spent on `exchange_id`, the buyer's own

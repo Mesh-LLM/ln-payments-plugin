@@ -4597,6 +4597,135 @@ async fn cold_deposit_covered_by_deposit_and_confirmed_by_sweep_is_billed() {
     );
 }
 
+/// The same message again, as a peer repeating itself would send it.
+fn copy(message: &Message) -> Message {
+    serde_json::from_value(serde_json::to_value(message).unwrap()).unwrap()
+}
+
+/// (exchange, phase) of every event queued so far.
+fn drain(
+    events: &mut tokio::sync::mpsc::Receiver<crate::lifecycle::Event>,
+) -> Vec<(String, &'static str)> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .map(|e| (e.exchange_id, e.phase))
+        .collect()
+}
+
+fn deposit_reports(events: &[(String, &str)]) -> Vec<String> {
+    events
+        .iter()
+        .filter(|(_, phase)| *phase == "input_settlement_observed")
+        .map(|(exchange, _)| exchange.clone())
+        .collect()
+}
+
+async fn wait_for(f: &Fixture, exchange: &str) -> Decision {
+    f.buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            Some(exchange),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .decision
+}
+
+#[tokio::test]
+async fn a_refused_tickets_deposit_is_reported_there_and_only_once() {
+    let mut f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    ready_ticket(&f).await;
+    // The ceiling drops below the ticket's rates: it stays ready, unsent.
+    f.buyer.buying.insert(
+        "model".into(),
+        Pricing {
+            input_msat_per_million: 1,
+            output_msat_per_million: 1,
+            cache_discount_percent: 50,
+        },
+    );
+    assert_eq!(wait_for(&f, "refused").await, Decision::Deny);
+    f.buyer
+        .report_refused_route("seller", "model", Some("refused-again"), None);
+    let first = drain(&mut events);
+    assert_eq!(deposit_reports(&first), ["refused"]);
+    f.buyer.buying.insert("model".into(), price());
+    f.buyer.refused.lock_unpoisoned().clear();
+    assert_eq!(wait_for(&f, "spender").await, Decision::Abstain);
+    let second = drain(&mut events);
+    assert_eq!(second, [("spender".to_string(), "terms_accepted")]);
+}
+
+#[tokio::test]
+async fn a_restart_after_a_refusal_does_not_report_the_deposit_again() {
+    let mut f = Fixture::new();
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission { ref terms, .. } = admission else {
+        panic!("not admission")
+    };
+    let id = terms.id.clone();
+    let paid = f
+        .buyer
+        .channel("seller", copy(&admission))
+        .await
+        .unwrap()
+        .remove(0);
+    f.seller.channel("buyer", paid).await.unwrap();
+    let ready = Message::Ready { id: id.clone() };
+    f.buyer.channel("seller", copy(&ready)).await.unwrap();
+    f.buyer
+        .report_refused_route("seller", "model", Some("refused"), Some(1));
+    // A new process knows only the ledger; the seller repeats its admission.
+    f.buyer.lifecycle = Default::default();
+    let mut events = f.buyer.lifecycle.capture();
+    // Even another attempt of the refused exchange does not report it again.
+    assert!(!f.buyer.owns_deposit_report(&id, "refused", Some(2)));
+    f.buyer.channel("seller", admission).await.unwrap();
+    f.buyer.channel("seller", ready).await.unwrap();
+    assert_eq!(wait_for(&f, "spender").await, Decision::Abstain);
+    let seen = drain(&mut events);
+    assert!(deposit_reports(&seen).is_empty(), "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_refusal_before_the_wallet_returns_is_reported_when_it_does() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let (credited_tx, credited_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *f.network.pay_credited.lock().unwrap() = Some(credited_tx);
+    *f.network.hold_next_pay.lock().unwrap() = Some(release_rx);
+    let pay_task = f.buyer.channel("seller", admission);
+    let race_task = async {
+        credited_rx.await.unwrap();
+        for (_, message) in f.seller.refresh_receipts().await.unwrap() {
+            f.buyer.channel("seller", message).await.unwrap();
+        }
+        f.buyer
+            .report_refused_route("seller", "model", Some("refused"), None);
+        assert!(drain(&mut events).is_empty());
+        release_tx.send(()).unwrap();
+    };
+    let (paid, ()) = tokio::join!(pay_task, race_task);
+    paid.unwrap();
+    assert_eq!(deposit_reports(&drain(&mut events)), ["refused"]);
+    assert_eq!(wait_for(&f, "spender").await, Decision::Abstain);
+    assert!(deposit_reports(&drain(&mut events)).is_empty());
+}
+
 #[tokio::test]
 async fn a_ready_that_overtakes_the_wallet_is_dispatched_on_an_exhausted_budget() {
     let f = Fixture::new();
