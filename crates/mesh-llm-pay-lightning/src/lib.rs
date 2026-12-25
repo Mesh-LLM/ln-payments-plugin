@@ -859,6 +859,11 @@ impl Engine {
                     .remove(&id);
                 self.release_buyer_admission(peer, &terms.model, &id);
                 self.lifecycle.payer_abandoned(&id);
+                if !self.buyer_enabled(peer).await {
+                    // Quote again once buying is back.
+                    self.requote.lock_unpoisoned().insert(peer.into());
+                    return Ok(vec![]);
+                }
                 Ok(self.scoped_quote(peer))
             }
             Message::Ready { id } => self.receive_ready(peer, id),
@@ -1828,7 +1833,7 @@ impl Engine {
         // not start a duplicate payment or send another hello/recover sequence.
         let _handshake = self.connected.handshake.lock().await;
         let Some(epoch) = self.connected.begin(peer) else {
-            if !enabled {
+            if !self.buyer_enabled(peer).await {
                 // Such as a ticket given back after this connection recovered.
                 return Ok(self.repeat_paid(peer).await);
             }
@@ -1844,12 +1849,6 @@ impl Engine {
             }
             return Ok(vec![]);
         };
-        // The budget may have run out while waiting for the lock.
-        let enabled = enabled && self.buyer_enabled(peer).await;
-        let added = model.filter(|model| enabled && self.ask(peer, model));
-        if enabled {
-            self.requote.lock_unpoisoned().remove(peer);
-        }
         // The seller quotes every model again on a fresh connection.
         self.refused
             .lock_unpoisoned()
@@ -1893,16 +1892,32 @@ impl Engine {
                 messages.push(Message::Recover { id: terms.id });
             }
         }
-        // A Hello naming no model would ask for every priced model, so
-        // `scoped_quote` stays silent until a request names one.
-        let mut scoped = self.scoped_quote(peer).into_iter().filter(|_| enabled);
-        if let Some(hello) = scoped.next() {
-            messages.insert(0, hello);
-            messages.extend(scoped);
-        }
-        // `Recover` says nothing of an admission still pending; a repeated
-        // `Paid` makes the seller send `Ready` for its unspent ticket again.
-        if !enabled {
+        // Read only now: the budget may have run out during any wait above.
+        let buying = self.buyer_enabled(peer).await;
+        let added = model.filter(|model| buying && self.ask(peer, model));
+        if buying {
+            self.requote.lock_unpoisoned().remove(peer);
+            // A Hello naming no model would ask for every priced model, so
+            // `scoped_quote` stays silent until a request names one.
+            let mut scoped = self.scoped_quote(peer).into_iter();
+            if let Some(hello) = scoped.next() {
+                messages.insert(0, hello);
+                messages.extend(scoped);
+            }
+        } else {
+            // Keep settling what was sent and recovering what was paid for.
+            let owed = self.paid_tickets(peer, None).await;
+            messages.retain(|message| match message {
+                Message::Recover { id } => {
+                    owed.contains(id)
+                        || self
+                            .service
+                            .ledger
+                            .is_metered_dispatched(id)
+                            .unwrap_or(false)
+                }
+                _ => true,
+            });
             messages.extend(self.repeat_paid(peer).await);
         }
         if !self.connected.complete(peer, epoch) {

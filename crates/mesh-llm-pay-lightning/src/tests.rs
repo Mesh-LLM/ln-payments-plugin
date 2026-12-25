@@ -1603,6 +1603,29 @@ async fn a_connected_peer_owing_a_ticket_is_sent_paid_and_no_quote() {
     assert!(f.buyer.requote.lock_unpoisoned().contains("seller"));
 }
 
+/// With buying off, a reconnect recovers the paid ticket and nothing else that
+/// was never sent, and an abandoned admission asks for no new quote.
+#[tokio::test]
+async fn buying_off_recovers_only_what_was_paid_or_sent_and_quotes_nothing() {
+    let f = Fixture::new();
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let (id, _ready) = last_deposit(&f).await;
+    f.buyer.peer_down("seller");
+    let messages = f.buyer.peer_up("seller").await.unwrap();
+    assert!(
+        matches!(&messages[..], [Message::Recover { id: a }, Message::Paid { id: b }]
+            if a == &id && b == &id),
+        "{messages:?}"
+    );
+    f.buyer.ask("seller", "model");
+    let replies = f
+        .buyer
+        .channel("seller", Message::Abandoned { id })
+        .await
+        .unwrap();
+    assert!(replies.is_empty(), "{replies:?}");
+}
+
 #[tokio::test]
 async fn a_waiter_is_refused_as_soon_as_another_takes_the_one_paid_ticket() {
     let f = Fixture::new();

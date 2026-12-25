@@ -672,7 +672,7 @@ impl Ledger {
                    SELECT 1 FROM charges c
                    WHERE c.request_id = r.id
                      AND c.segment = 0
-                     AND c.state IN ('prepared', 'pending', 'succeeded')
+                     AND c.state IN ('pending', 'succeeded')
                )",
         )?;
         let ids = statement.query_map(params![peer, model], |r| r.get(0))?;
