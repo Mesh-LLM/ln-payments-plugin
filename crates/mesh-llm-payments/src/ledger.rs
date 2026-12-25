@@ -586,10 +586,12 @@ impl Ledger {
             .is_some())
     }
 
-    /// Whether the ledger holds an approved, undispatched metered buyer
-    /// admission for `(peer, model)` that the seller may still honor (either a
-    /// zero-deposit warm admission or one whose deposit was started or paid).
-    pub fn has_open_metered_admission(&self, peer: &str, model: &str) -> Result<bool> {
+    /// Whether the ledger holds an approved metered buyer admission for
+    /// `(peer, model)` that the seller may still honor: one dispatched and not
+    /// yet finished, or one still to be dispatched (a zero-deposit warm
+    /// admission, or one whose deposit was started or paid). One query, so a
+    /// ticket moving between the two states is seen in either.
+    pub fn has_unfinished_metered_admission(&self, peer: &str, model: &str) -> Result<bool> {
         Ok(self.lock()?.query_row(
             "SELECT EXISTS(
                  SELECT 1
@@ -598,12 +600,12 @@ impl Ledger {
                  WHERE r.state = 'approved'
                    AND json_extract(r.terms, '$.peer') = ?1
                    AND json_extract(r.terms, '$.model') = ?2
-                   AND NOT EXISTS (
-                       SELECT 1 FROM settings d
-                       WHERE d.key = 'metered-dispatched/' || r.id
-                   )
                    AND (
-                       CAST(json_extract(s.value, '$.deposit_msat') AS INTEGER) = 0
+                       EXISTS (
+                           SELECT 1 FROM settings d
+                           WHERE d.key = 'metered-dispatched/' || r.id
+                       )
+                       OR CAST(json_extract(s.value, '$.deposit_msat') AS INTEGER) = 0
                        OR EXISTS (
                            SELECT 1 FROM charges c
                            WHERE c.request_id = r.id
@@ -611,23 +613,6 @@ impl Ledger {
                              AND c.state IN ('pending', 'succeeded')
                        )
                    )
-             )",
-            params![peer, model],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// Whether a buyer request with `peer` for `model` was dispatched and is
-    /// not yet finished.
-    pub fn has_dispatched_metered_request(&self, peer: &str, model: &str) -> Result<bool> {
-        Ok(self.lock()?.query_row(
-            "SELECT EXISTS(
-                 SELECT 1
-                 FROM requests r
-                 JOIN settings d ON d.key = 'metered-dispatched/' || r.id
-                 WHERE r.state = 'approved'
-                   AND json_extract(r.terms, '$.peer') = ?1
-                   AND json_extract(r.terms, '$.model') = ?2
              )",
             params![peer, model],
             |r| r.get(0),

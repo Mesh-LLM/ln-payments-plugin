@@ -1403,6 +1403,16 @@ async fn a_ticket_marked_dispatched_already_keeps_other_requests_off() {
         .unwrap();
     let second = f.buyer.buyer_refusal("seller", "model").await.unwrap();
     assert_eq!(second.status, Some(402));
+    // Nor while the claim is given back: the mark is gone, the ticket is open.
+    assert!(
+        f.buyer
+            .service
+            .ledger
+            .unmark_metered_dispatched(&id)
+            .unwrap()
+    );
+    let third = f.buyer.buyer_refusal("seller", "model").await.unwrap();
+    assert_eq!(third.status, Some(402));
 }
 
 /// Exhaust today's budget the way the live repro did: cap it at what is spent.

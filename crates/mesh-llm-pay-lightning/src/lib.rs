@@ -1890,15 +1890,7 @@ impl Engine {
             || self
                 .service
                 .ledger
-                .has_open_metered_admission(peer, model)
-                .unwrap_or(true)
-            // Asked second: a ticket only ever moves from open to dispatched.
-            // A request let through while one is on its way could reach the
-            // seller first and be served on that ticket.
-            || self
-                .service
-                .ledger
-                .has_dispatched_metered_request(peer, model)
+                .has_unfinished_metered_admission(peer, model)
                 .unwrap_or(true)
         {
             return Some(payment_required());
