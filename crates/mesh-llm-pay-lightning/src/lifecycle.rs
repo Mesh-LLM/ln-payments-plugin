@@ -732,8 +732,9 @@ impl Lifecycle {
     }
 
     /// Publish the payer's `events` for admission `id`, leaving out its paid
-    /// deposit when that was reported before.
-    fn emit_payer(&self, id: &str, mut events: Vec<Option<Event>>) {
+    /// deposit when that was reported before. Then nothing of the `refused`
+    /// exchange is left to say either.
+    fn emit_payer(&self, id: &str, mut events: Vec<Option<Event>>, refused: Option<&str>) {
         let paid = events
             .iter()
             .flatten()
@@ -742,7 +743,10 @@ impl Lifecycle {
             && self.sender.get().is_some()
             && self.first_report.get().is_some_and(|first| !first(id))
         {
-            events.retain(|e| e.as_ref().is_none_or(|e| e.segment != Some(0)));
+            events.retain(|e| {
+                e.as_ref()
+                    .is_none_or(|e| e.segment != Some(0) && refused != Some(&e.exchange_id))
+            });
         }
         self.emit(events);
     }
@@ -769,6 +773,7 @@ impl Lifecycle {
             deposit_published: false,
         };
         let mut events = Vec::new();
+        let mut refused_exchange = None;
         {
             let mut payer = lock_unpoisoned(&self.payer);
             if payer.closed.contains_key(&terms.id) {
@@ -776,6 +781,7 @@ impl Lifecycle {
             }
             if let Some(refused) = payer.refused.remove(&terms.id) {
                 events.extend(refused_events(&refused, &mut admission));
+                refused_exchange = Some(refused.exchange_id);
             }
             match payer.active.remove(&terms.id) {
                 None => {
@@ -825,7 +831,7 @@ impl Lifecycle {
                 }
             }
         }
-        self.emit_payer(&terms.id, events);
+        self.emit_payer(&terms.id, events, refused_exchange.as_deref());
     }
 
     /// Payer: the buyer refused `exchange_id` while holding admission `id`,
@@ -859,7 +865,7 @@ impl Lifecycle {
                 None => payer.refused.insert(id, refused),
             }
         }
-        self.emit_payer(id, events);
+        self.emit_payer(id, events, Some(exchange_id));
     }
 
     /// Payer: admission `id` is spent on `exchange_id`, the buyer's own
@@ -915,7 +921,7 @@ impl Lifecycle {
                 }
             }
         }
-        self.emit_payer(id, events);
+        self.emit_payer(id, events, None);
     }
 
     /// Payer: an admission claimed for a route the host never dispatched is
