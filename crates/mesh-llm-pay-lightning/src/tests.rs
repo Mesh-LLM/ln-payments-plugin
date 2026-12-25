@@ -268,6 +268,14 @@ impl Fixture {
         self.seller.channel("buyer", paid).await.unwrap();
         id
     }
+    /// `dispatch`, with the seller serving it as `exchange`.
+    async fn dispatch_as(&self, exchange: &str) {
+        self.dispatch().await;
+        assert_eq!(
+            self.seller.gate(&gate(exchange, "buyer")).unwrap().decision,
+            Decision::Allow
+        );
+    }
     async fn dispatch(&self) -> String {
         let id = self.prepare().await;
         self.buyer
@@ -1285,6 +1293,128 @@ async fn both_sides_publish_lifecycle_events_joined_on_their_exchange() {
     assert_eq!(seller[2].tokens, Some(1000));
 }
 
+fn set_daily_budget(f: &Fixture, msat: u64) {
+    f.buyer
+        .service
+        .ledger
+        .set_policy(&Policy {
+            mode: ApprovalMode::Automatic,
+            daily_budget_msat: Some(msat),
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_ticket_whose_deposit_used_up_the_budget_is_dispatched_and_settled() {
+    let f = Fixture::new();
+    // The reported boundary: the day's allowance is exactly the deposit.
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission { ref terms, .. } = admission else {
+        panic!("not admission")
+    };
+    let id = terms.id.clone();
+    set_daily_budget(&f, terms.deposit_msat);
+    let paid = f
+        .buyer
+        .channel("seller", admission)
+        .await
+        .unwrap()
+        .remove(0);
+    let ready = f.seller.channel("buyer", paid).await.unwrap();
+    assert!(
+        matches!(&ready[..], [Message::Ready { id: ready }] if ready == &id),
+        "{ready:?}"
+    );
+    for message in ready {
+        f.buyer.channel("seller", message).await.unwrap();
+    }
+    assert!(!f.buyer.buyer_enabled("seller").await);
+    assert!(f.buyer.buyer_refusal("seller", "model").await.is_none());
+    let decision = f
+        .buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            Some("exchange-last"),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decision.decision, Decision::Abstain);
+    // While that ticket is on its way, another request may not overtake it.
+    let second = f.buyer.buyer_refusal("seller", "model").await.unwrap();
+    assert_eq!(second.status, Some(402));
+    assert_eq!(
+        f.seller.gate(&gate("seller-ex", "buyer")).unwrap().decision,
+        Decision::Allow
+    );
+    // And no new deposit is paid on the exhausted budget.
+    let next = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let sends = f.network.sends.load(Ordering::SeqCst);
+    assert!(f.buyer.channel("seller", next).await.is_err());
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), sends);
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "seller-ex",
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    // The final, past the budget, is still paid: the work was admitted.
+    let mut events = f.buyer.lifecycle.capture();
+    f.buyer.channel("seller", settlement).await.unwrap();
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|e| e.phase == "output_settlement_observed")
+    );
+}
+
+#[tokio::test]
+async fn a_ticket_marked_dispatched_already_keeps_other_requests_off() {
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    exhaust_budget(&f).await;
+    // Between the claim's ledger mark and its in-memory bookkeeping.
+    assert_eq!(
+        f.buyer.pop_ready_ticket(&("seller".into(), "model".into())),
+        Some(id.clone())
+    );
+    f.buyer
+        .service
+        .ledger
+        .mark_metered_dispatched_with_audit(&id, false)
+        .unwrap();
+    let second = f.buyer.buyer_refusal("seller", "model").await.unwrap();
+    assert_eq!(second.status, Some(402));
+    // Nor while the claim is given back: the mark is gone, the ticket is open.
+    assert!(
+        f.buyer
+            .service
+            .ledger
+            .unmark_metered_dispatched(&id)
+            .unwrap()
+    );
+    let third = f.buyer.buyer_refusal("seller", "model").await.unwrap();
+    assert_eq!(third.status, Some(402));
+}
+
 /// Exhaust today's budget the way the live repro did: cap it at what is spent.
 async fn exhaust_budget(f: &Fixture) {
     let available = f
@@ -1315,11 +1445,62 @@ async fn ready_ticket(f: &Fixture) {
         .unwrap();
 }
 
+/// Two requests may both pass the route hook for one paid ticket: the one that
+/// finds it taken is refused payment, not failed.
 #[tokio::test]
-async fn exhausted_budget_refuses_a_route_with_a_prepared_ticket() {
+async fn a_second_request_for_the_one_paid_ticket_is_refused_payment() {
+    let f = Fixture::new();
+    ready_ticket(&f).await;
+    exhaust_budget(&f).await;
+    assert!(f.buyer.buyer_refusal("seller", "model").await.is_none());
+    assert!(f.buyer.buyer_refusal("seller", "model").await.is_none());
+    let wait = || {
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+    };
+    assert_eq!(wait().await.unwrap().decision, Decision::Abstain);
+    assert_eq!(wait().await.unwrap().status, Some(402));
+}
+
+#[tokio::test]
+async fn exhausted_budget_refuses_a_route_with_a_ticket_no_deposit_paid_for() {
     let f = Fixture::new();
     assert!(f.buyer.buyer_refusal("seller", "model").await.is_none());
-    ready_ticket(&f).await;
+    // One served exchange earns a warm ticket, which costs no deposit.
+    f.dispatch_as("first").await;
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "first",
+            json!({"prompt_tokens": 2000, "completion_tokens": 1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let paid = f
+        .buyer
+        .channel("seller", settlement)
+        .await
+        .unwrap()
+        .remove(0);
+    let warm = f
+        .seller
+        .channel("buyer", paid)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m, Message::Admission { .. }))
+        .unwrap();
+    let Message::Admission { ref terms, .. } = warm else {
+        unreachable!()
+    };
+    assert_eq!(terms.deposit_msat, 0);
+    let id = terms.id.clone();
+    f.buyer.channel("seller", warm).await.unwrap();
+    f.buyer
+        .channel("seller", Message::Ready { id })
+        .await
+        .unwrap();
     exhaust_budget(&f).await;
     let refused = f.buyer.buyer_refusal("seller", "model").await.unwrap();
     assert_eq!(refused.decision, Decision::Deny);
@@ -1330,15 +1511,7 @@ async fn exhausted_budget_refuses_a_route_with_a_prepared_ticket() {
     let other = f.buyer.buyer_refusal("other", "model").await.unwrap();
     assert_ne!(other.decision, Decision::Deny);
     // Restoring the budget dispatches again, through the kept ticket.
-    f.buyer
-        .service
-        .ledger
-        .set_policy(&Policy {
-            mode: ApprovalMode::Automatic,
-            daily_budget_msat: Some(100_000),
-            ..Default::default()
-        })
-        .unwrap();
+    set_daily_budget(&f, 100_000);
     assert!(f.buyer.buyer_refusal("seller", "model").await.is_none());
 }
 
@@ -1357,16 +1530,20 @@ async fn ready_ticket_is_not_claimed_once_policy_stops_buying() {
         .unwrap();
     // Policy changed after the ticket became ready: it is neither claimed nor
     // dispatched, and the route is refused.
-    assert!(
-        f.buyer
-            .buyer_wait(
-                "seller",
-                "model",
-                None,
-                std::time::Duration::from_millis(10)
-            )
-            .await
-            .is_err()
+    let waited = f
+        .buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            None,
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited.status, Some(402));
+    assert_eq!(
+        f.buyer.ready_ids.lock_unpoisoned()[&("seller".into(), "model".into())].len(),
+        1
     );
     assert_eq!(
         f.buyer
@@ -4418,6 +4595,44 @@ async fn cold_deposit_covered_by_deposit_and_confirmed_by_sweep_is_billed() {
             .as_deref(),
         Some("completed")
     );
+}
+
+#[tokio::test]
+async fn a_ready_that_overtakes_the_wallet_is_dispatched_on_an_exhausted_budget() {
+    let f = Fixture::new();
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let (credited_tx, credited_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *f.network.pay_credited.lock().unwrap() = Some(credited_tx);
+    *f.network.hold_next_pay.lock().unwrap() = Some(release_rx);
+    let pay_task = f.buyer.channel("seller", admission);
+    let race_task = async {
+        credited_rx.await.unwrap();
+        for (_, message) in f.seller.refresh_receipts().await.unwrap() {
+            f.buyer.channel("seller", message).await.unwrap();
+        }
+        exhaust_budget(&f).await;
+        let decision = f
+            .buyer
+            .buyer_wait(
+                "seller",
+                "model",
+                Some("exchange-race"),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        release_tx.send(()).unwrap();
+        decision
+    };
+    let (paid, decision) = tokio::join!(pay_task, race_task);
+    paid.unwrap();
+    assert_eq!(decision.decision, Decision::Abstain);
 }
 
 #[tokio::test]

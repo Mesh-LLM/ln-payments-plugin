@@ -1339,6 +1339,41 @@ impl Engine {
             .await;
         matches!(budget.intent, PaymentIntent::AllowPaid { .. }) && budget.available_msat > 0
     }
+    /// Whether ticket `id` may be spent although `buyer_enabled` says nothing
+    /// is left: the policy still buys from `peer`, and what used the budget up
+    /// is this ticket's own deposit.
+    async fn paid_for(&self, peer: &str, id: &str) -> bool {
+        if !self.buy_peers.is_empty() && !self.buy_peers.contains(peer) {
+            return false;
+        }
+        let budget = self
+            .service
+            .routing_budget(RoutingBudgetRequest {
+                request_intent: None,
+            })
+            .await;
+        matches!(budget.intent, PaymentIntent::AllowPaid { .. })
+            && self
+                .service
+                .ledger
+                .budget_covers_deposit(id, mesh_llm_wallet::now_ms())
+                .unwrap_or(false)
+    }
+    /// Whether a ready ticket for `key` is one `paid_for` lets through.
+    async fn holds_paid_ticket(&self, key: &(String, String)) -> bool {
+        let ids: Vec<String> = self
+            .ready_ids
+            .lock_unpoisoned()
+            .get(key)
+            .map(|queue| queue.iter().cloned().collect())
+            .unwrap_or_default();
+        for id in ids {
+            if self.paid_for(&key.0, &id).await {
+                return true;
+            }
+        }
+        false
+    }
     /// The most one admission with `peer` may cost, or why it is refused. The
     /// seller's rates are bounded by the model's configured ceiling when there
     /// is one, else by the spending policy's rate ceiling. Rates above it are
@@ -1848,11 +1883,14 @@ impl Engine {
             return None;
         }
         let key = (peer.to_owned(), model.to_owned());
+        if self.holds_paid_ticket(&key).await {
+            return None;
+        }
         if self.buyer_ready.lock_unpoisoned().contains(&key)
             || self
                 .service
                 .ledger
-                .has_open_metered_admission(peer, model)
+                .has_unfinished_metered_admission(peer, model)
                 .unwrap_or(true)
         {
             return Some(payment_required());
@@ -2110,8 +2148,16 @@ impl Engine {
         audit_attempt_id: Option<Option<String>>,
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
-        ensure!(self.buyer_enabled(peer).await, "seller not authorized");
         let key = (peer.to_owned(), model.to_owned());
+        ensure!(
+            self.buy_peers.is_empty() || self.buy_peers.contains(peer),
+            "seller not authorized"
+        );
+        // Nothing left to spend, such as the one paid ticket another request
+        // took: refuse payment, so the host tries the next seller.
+        if !self.buyer_enabled(peer).await && !self.holds_paid_ticket(&key).await {
+            return Ok(payment_required());
+        }
         let start = tokio::time::Instant::now();
         let until = start + deadline;
         loop {
@@ -2134,7 +2180,7 @@ impl Engine {
             if let Some(id) = self.pop_ready_ticket(&key) {
                 // The policy may have changed while this request waited for
                 // Ready: claim the ticket only if buying is still permitted.
-                if !self.buyer_enabled(peer).await {
+                if !self.buyer_enabled(peer).await && !self.paid_for(peer, &id).await {
                     self.return_ready_ticket(key, id, epoch);
                     return Ok(payment_required());
                 }
