@@ -835,7 +835,7 @@ impl Lifecycle {
 
     /// Payer: the buyer refused `exchange_id` while holding admission `id`,
     /// whose deposit is paid. The money moved, so report it there, once.
-    pub fn payer_refused(
+    pub fn payer_deposit_refused(
         &self,
         id: &str,
         exchange_id: &str,

@@ -1918,7 +1918,7 @@ impl Engine {
     fn report_refused(&self, id: &str, exchange: Option<&str>, peer: &str, attempt: Option<u64>) {
         if let Some(exchange) = exchange {
             self.lifecycle
-                .payer_refused(id, exchange, Some(peer), attempt);
+                .payer_deposit_refused(id, exchange, Some(peer), attempt);
         }
     }
     /// `report_refused` for a route refused before any claim: the ticket it

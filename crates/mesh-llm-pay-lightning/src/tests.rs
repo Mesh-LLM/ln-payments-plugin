@@ -4683,7 +4683,7 @@ async fn a_wait_entered_with_buying_off_reports_the_open_tickets_deposit() {
             std::time::Duration::from_secs(1),
         )
         .await;
-    assert!(wait.is_err());
+    assert_eq!(wait.unwrap().status, Some(402));
     assert_eq!(deposit_reports(&drain(&mut events)), ["handshake"]);
 }
 
@@ -4779,7 +4779,7 @@ async fn a_reported_deposit_drops_the_refusal_and_keeps_the_later_attempt() {
         }
         f.buyer
             .lifecycle
-            .payer_refused(&id, "shared", Some("seller"), Some(1));
+            .payer_deposit_refused(&id, "shared", Some("seller"), Some(1));
         f.buyer
             .lifecycle
             .payer_dispatched(&id, "shared", Some("seller"), Some(2));
