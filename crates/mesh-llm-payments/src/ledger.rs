@@ -650,6 +650,35 @@ impl Ledger {
         )?)
     }
 
+    /// `peer`'s approved, undispatched admissions, for one `model` or any,
+    /// with their own deposit submitted and not failed.
+    pub fn unspent_deposit_admissions(
+        &self,
+        peer: &str,
+        model: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT r.id
+             FROM requests r
+             JOIN settings s ON s.key = 'metered-payer/' || r.id
+             WHERE r.state = 'approved'
+               AND json_extract(r.terms, '$.peer') = ?1
+               AND (?2 IS NULL OR json_extract(r.terms, '$.model') = ?2)
+               AND NOT EXISTS (
+                   SELECT 1 FROM settings d WHERE d.key = 'metered-dispatched/' || r.id
+               )
+               AND EXISTS (
+                   SELECT 1 FROM charges c
+                   WHERE c.request_id = r.id
+                     AND c.segment = 0
+                     AND c.state IN ('prepared', 'pending', 'succeeded')
+               )",
+        )?;
+        let ids = statement.query_map(params![peer, model], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Whether today's budget still has room once request `id`'s own deposit
     /// is left out of it, so that deposit, not yet failed, is why nothing is
     /// left. False for a request with no deposit, or under free-only.

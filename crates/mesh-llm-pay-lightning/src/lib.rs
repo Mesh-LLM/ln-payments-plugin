@@ -1655,20 +1655,24 @@ impl Engine {
                 .budget_covers_deposit(id, mesh_llm_wallet::now_ms())
                 .unwrap_or(false)
     }
-    /// Whether a ready ticket for `key` is one `paid_for` lets through.
-    async fn holds_paid_ticket(&self, key: &(String, String)) -> bool {
-        let ids: Vec<String> = self
-            .ready_ids
-            .lock_unpoisoned()
-            .get(key)
-            .map(|queue| queue.iter().cloned().collect())
-            .unwrap_or_default();
+    /// The tickets `peer` owes this node, ready or still coming, that
+    /// `paid_for` lets through.
+    async fn paid_tickets(&self, peer: &str, model: Option<&str>) -> Vec<String> {
+        let ids = self
+            .service
+            .ledger
+            .unspent_deposit_admissions(peer, model)
+            .unwrap_or_else(|error| {
+                crate::diagnostics::record_error(&error);
+                Vec::new()
+            });
+        let mut paid = Vec::new();
         for id in ids {
-            if self.paid_for(&key.0, &id).await {
-                return true;
+            if self.paid_for(peer, &id).await {
+                paid.push(id);
             }
         }
-        false
+        paid
     }
     /// The most one admission with `peer` may cost, or why it is refused. The
     /// seller's rates are bounded by the model's configured ceiling when there
@@ -1799,7 +1803,15 @@ impl Engine {
     pub async fn peer_up_for(&self, peer: &str, model: Option<&str>) -> Result<Vec<Message>> {
         // A name no seller would accept in a Hello is never asked for.
         let model = model.filter(|model| model.len() <= MODEL_NAME_BYTES);
-        if !self.buyer_enabled(peer).await {
+        // With buying off, only the tickets already paid for are recovered:
+        // nothing is asked for.
+        let enabled = self.buyer_enabled(peer).await;
+        let owed = if enabled {
+            Vec::new()
+        } else {
+            self.paid_tickets(peer, None).await
+        };
+        if !enabled && owed.is_empty() {
             return Ok(vec![]);
         }
         // Only discovery/reconnect reconciles uncertain submissions. Holding this
@@ -1807,6 +1819,9 @@ impl Engine {
         // not start a duplicate payment or send another hello/recover sequence.
         let _handshake = self.connected.handshake.lock().await;
         let Some(epoch) = self.connected.begin(peer) else {
+            if !enabled {
+                return Ok(vec![]);
+            }
             // Connected already: quote again after a failed deposit, when a
             // cached `Unpriced` entry expired, or when this is the first
             // request for a model the seller was not asked for.
@@ -1819,8 +1834,10 @@ impl Engine {
             }
             return Ok(vec![]);
         };
-        let added = model.filter(|model| self.ask(peer, model));
-        self.requote.lock_unpoisoned().remove(peer);
+        let added = model.filter(|model| enabled && self.ask(peer, model));
+        if enabled {
+            self.requote.lock_unpoisoned().remove(peer);
+        }
         // The seller quotes every model again on a fresh connection.
         self.refused
             .lock_unpoisoned()
@@ -1866,11 +1883,14 @@ impl Engine {
         }
         // A Hello naming no model would ask for every priced model, so
         // `scoped_quote` stays silent until a request names one.
-        let mut scoped = self.scoped_quote(peer).into_iter();
+        let mut scoped = self.scoped_quote(peer).into_iter().filter(|_| enabled);
         if let Some(hello) = scoped.next() {
             messages.insert(0, hello);
             messages.extend(scoped);
         }
+        // `Recover` says nothing of an admission still pending; a repeated
+        // `Paid` makes the seller send `Ready` for its unspent ticket again.
+        messages.extend(owed.into_iter().map(|id| Message::Paid { id }));
         if !self.connected.complete(peer, epoch) {
             // `peer_down` cleared the scope while this handshake ran: do not leave
             // this handshake's model in it for the next connection.
@@ -2236,10 +2256,10 @@ impl Engine {
         if self.buyer_enabled(peer).await {
             return None;
         }
-        let key = (peer.to_owned(), model.to_owned());
-        if self.holds_paid_ticket(&key).await {
+        if !self.paid_tickets(peer, Some(model)).await.is_empty() {
             return None;
         }
+        let key = (peer.to_owned(), model.to_owned());
         if self.buyer_ready.lock_unpoisoned().contains(&key)
             || self
                 .service
@@ -2554,9 +2574,11 @@ impl Engine {
             self.buy_peers.is_empty() || self.buy_peers.contains(peer),
             "seller not authorized"
         );
+        let enabled = self.buyer_enabled(peer).await;
+        let owed = !self.paid_tickets(peer, Some(model)).await.is_empty();
         // Nothing left to spend, such as the one paid ticket another request
         // took: refuse payment, so the host tries the next seller.
-        if !self.buyer_enabled(peer).await && !self.holds_paid_ticket(&key).await {
+        if !enabled && !owed {
             // The budget may have run out since the route was selected.
             self.report_refused_route(peer, model, exchange, attempt);
             return Ok(payment_required());
@@ -2682,17 +2704,18 @@ impl Engine {
             if self.is_buyer_unpriced(peer, model) {
                 return Ok(OpenAiExchangeDecision::default());
             }
-            if !self.buy_peers.contains(peer)
-                && !self.known.lock_unpoisoned().contains(peer)
-                && self.is_free_peer_cached(peer)
-            {
+            // A seller owing a ticket is not probed as a free one: its `Ready`
+            // may be late, and passing without it would skip the claim.
+            let unknown = !owed
+                && !self.buy_peers.contains(peer)
+                && !self.known.lock_unpoisoned().contains(peer);
+            if unknown && self.is_free_peer_cached(peer) {
                 return Ok(OpenAiExchangeDecision::default());
             }
             if ended {
                 return Ok(payment_required());
             }
-            let probing_unknown =
-                !self.buy_peers.contains(peer) && !self.known.lock_unpoisoned().contains(peer);
+            let probing_unknown = unknown;
             let wait_until = if probing_unknown {
                 (start + self.free_peer_probe).min(until)
             } else {

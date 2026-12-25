@@ -1432,7 +1432,7 @@ async fn a_ticket_marked_dispatched_already_keeps_other_requests_off() {
         .unwrap();
     let second = f.buyer.buyer_refusal("seller", "model").await.unwrap();
     assert_eq!(second.status, Some(402));
-    // Nor while the claim is given back: the mark is gone, the ticket is open.
+    // Once the claim is given back the ticket is owed again: wait for it.
     assert!(
         f.buyer
             .service
@@ -1440,8 +1440,7 @@ async fn a_ticket_marked_dispatched_already_keeps_other_requests_off() {
             .unmark_metered_dispatched(&id)
             .unwrap()
     );
-    let third = f.buyer.buyer_refusal("seller", "model").await.unwrap();
-    assert_eq!(third.status, Some(402));
+    assert!(f.buyer.buyer_refusal("seller", "model").await.is_none());
 }
 
 /// Exhaust today's budget the way the live repro did: cap it at what is spent.
@@ -1489,6 +1488,108 @@ async fn a_second_request_for_the_one_paid_ticket_is_refused_payment() {
     };
     assert_eq!(wait().await.unwrap().decision, Decision::Abstain);
     assert_eq!(wait().await.unwrap().status, Some(402));
+}
+
+/// A deposit that uses up the day's budget, paid, with the seller's `Ready` not
+/// yet delivered. Returns the ticket id and that `Ready`.
+async fn last_deposit(f: &Fixture) -> (String, Vec<Message>) {
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission { ref terms, .. } = admission else {
+        panic!("not admission")
+    };
+    let id = terms.id.clone();
+    set_daily_budget(f, terms.deposit_msat);
+    let paid = f
+        .buyer
+        .channel("seller", admission)
+        .await
+        .unwrap()
+        .remove(0);
+    let ready = f.seller.channel("buyer", paid).await.unwrap();
+    assert!(!f.buyer.buyer_enabled("seller").await);
+    (id, ready)
+}
+
+/// Deliver the buyer's `messages` to the seller and its answers back.
+async fn exchange_messages(f: &Fixture, messages: Vec<Message>) {
+    for message in messages {
+        for reply in f.seller.channel("buyer", message).await.unwrap() {
+            f.buyer.channel("seller", reply).await.unwrap();
+        }
+    }
+}
+
+fn quotes(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .any(|m| matches!(m, Message::Quote | Message::Hello { .. }))
+}
+
+#[tokio::test]
+async fn a_request_before_ready_waits_for_the_ticket_its_deposit_paid_for() {
+    let f = Fixture::new();
+    let (id, ready) = last_deposit(&f).await;
+    assert!(f.buyer.buyer_refusal("seller", "model").await.is_none());
+    let wait = f.buyer.buyer_wait(
+        "seller",
+        "model",
+        Some("early"),
+        std::time::Duration::from_secs(1),
+    );
+    let arrive = async {
+        tokio::task::yield_now().await;
+        for message in ready {
+            f.buyer.channel("seller", message).await.unwrap();
+        }
+    };
+    let (decision, ()) = tokio::join!(wait, arrive);
+    assert_eq!(decision.unwrap().decision, Decision::Abstain);
+    assert!(f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
+    // Spent: nothing is left to let a further request through.
+    assert!(f.buyer.buyer_refusal("seller", "model").await.is_some());
+}
+
+#[tokio::test]
+async fn a_reconnect_recovers_the_paid_ticket_on_a_used_up_budget() {
+    let mut f = Fixture::new();
+    f.buyer.buy_peers.clear();
+    f.buyer.free_peer_probe = std::time::Duration::from_millis(1);
+    // A seller outside `buy_peers` may admit only while connected.
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let (id, ready) = last_deposit(&f).await;
+    for message in ready {
+        f.buyer.channel("seller", message).await.unwrap();
+    }
+    f.buyer.peer_down("seller");
+    // A failed deposit elsewhere asked for a new quote; it waits for budget.
+    f.buyer.ask("seller", "model");
+    let messages = f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    assert!(!quotes(&messages));
+    assert!(f.buyer.buyer_refusal("seller", "model").await.is_none());
+    let wait = f.buyer.buyer_wait(
+        "seller",
+        "model",
+        Some("later"),
+        std::time::Duration::from_secs(1),
+    );
+    // Ready comes after the free-peer probe would have let the request pass.
+    let arrive = async {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        exchange_messages(&f, messages).await;
+    };
+    let (decision, ()) = tokio::join!(wait, arrive);
+    assert_eq!(decision.unwrap().decision, Decision::Abstain);
+    assert!(f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
+    // A connected peer is not asked for anything while buying is off.
+    f.buyer.requote.lock_unpoisoned().insert("seller".into());
+    let again = f.buyer.peer_up_for("seller", Some("other")).await.unwrap();
+    assert!(again.is_empty());
+    assert!(f.buyer.requote.lock_unpoisoned().contains("seller"));
 }
 
 #[tokio::test]
