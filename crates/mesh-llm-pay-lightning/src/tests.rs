@@ -4952,6 +4952,31 @@ async fn a_wait_entered_with_buying_off_reports_the_open_tickets_deposit() {
     assert_eq!(deposit_reports(&drain(&mut events)), ["handshake"]);
 }
 
+/// The deposit is paid and `Ready` never arrives: the wait ends refused and
+/// says where the money went.
+#[tokio::test]
+async fn a_wait_that_times_out_reports_the_paid_deposit() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    f.prepare().await;
+    assert_eq!(wait_for(&f, "expired").await, Decision::Deny);
+    assert_eq!(deposit_reports(&drain(&mut events)), ["expired"]);
+}
+
+/// A disconnect empties the ready queue; the ledger still holds the ticket.
+#[tokio::test]
+async fn a_refusal_after_a_disconnect_reports_the_paid_deposit() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    ready_ticket(&f).await;
+    f.buyer.peer_down("seller");
+    f.buyer
+        .report_refused_route("seller", "model", Some("cleared"), None);
+    f.buyer
+        .report_refused_route("seller", "model", Some("again"), None);
+    assert_eq!(deposit_reports(&drain(&mut events)), ["cleared"]);
+}
+
 #[tokio::test]
 async fn a_restart_after_a_refusal_does_not_report_the_deposit_again() {
     let Fixture {

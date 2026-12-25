@@ -2308,8 +2308,9 @@ impl Engine {
                 .payer_deposit_refused(id, exchange, Some(peer), attempt);
         }
     }
-    /// `report_refused` for a route refused before any claim: the ticket it
-    /// would have spent is the first open one ready for `peer` and `model`.
+    /// Report to a refused `exchange` the paid deposits this node holds unspent
+    /// for `peer` and `model`: ready, still coming, or dropped from the queue by
+    /// a disconnect.
     pub fn report_refused_route(
         &self,
         peer: &str,
@@ -2317,13 +2318,15 @@ impl Engine {
         exchange: Option<&str>,
         attempt: Option<u64>,
     ) {
-        let ids: Vec<String> = self
-            .ready_ids
-            .lock_unpoisoned()
-            .get(&(peer.to_owned(), model.to_owned()))
-            .map(|queue| queue.iter().cloned().collect())
-            .unwrap_or_default();
-        if let Some(id) = ids.into_iter().find(|id| self.ticket_open(id)) {
+        let ids = self
+            .service
+            .ledger
+            .unspent_deposit_admissions(peer, Some(model))
+            .unwrap_or_else(|error| {
+                crate::diagnostics::record_error(&error);
+                Vec::new()
+            });
+        for id in ids {
             self.report_refused(&id, exchange, peer, attempt);
         }
     }
@@ -2598,6 +2601,34 @@ impl Engine {
         (quote, request): (Option<&str>, Option<&str>),
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
+        let result = self
+            .buyer_wait_loop(
+                peer,
+                model,
+                exchange,
+                attempt,
+                audit_attempt_id,
+                (quote, request),
+                deadline,
+            )
+            .await;
+        // Refused or failed: any deposit left unspent is reported here.
+        if !matches!(&result, Ok(decision) if decision.status.is_none()) {
+            self.report_refused_route(peer, model, exchange, attempt);
+        }
+        result
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn buyer_wait_loop(
+        &self,
+        peer: &str,
+        model: &str,
+        exchange: Option<&str>,
+        attempt: Option<u64>,
+        audit_attempt_id: Option<Option<String>>,
+        (quote, request): (Option<&str>, Option<&str>),
+        deadline: std::time::Duration,
+    ) -> Result<OpenAiExchangeDecision> {
         let key = (peer.to_owned(), model.to_owned());
         ensure!(
             self.buy_peers.is_empty() || self.buy_peers.contains(peer),
@@ -2608,8 +2639,6 @@ impl Engine {
         // Nothing left to spend, such as the one paid ticket another request
         // took: refuse payment, so the host tries the next seller.
         if !enabled && !owed {
-            // The budget may have run out since the route was selected.
-            self.report_refused_route(peer, model, exchange, attempt);
             return Ok(payment_required());
         }
         let start = tokio::time::Instant::now();
@@ -2633,7 +2662,6 @@ impl Engine {
                 return Ok(payment_required());
             }
             if let Some(refusal) = self.rate_refusal(peer, model)? {
-                self.report_refused_route(peer, model, exchange, attempt);
                 return Ok(refusal);
             }
             // A seller's refusal of this request's own quote ends it before any
@@ -2643,7 +2671,6 @@ impl Engine {
                     self.lifecycle
                         .payer_refused(exchange, Some(peer), attempt, reason);
                 }
-                self.report_refused_route(peer, model, exchange, attempt);
                 return Ok(payment_required());
             }
             // An approver's refusal ends the host request: no ticket, even one a
@@ -2663,7 +2690,6 @@ impl Engine {
                 // The policy may have changed while this request waited for
                 // Ready: claim the ticket only if buying is still permitted.
                 if !self.buyer_enabled(peer).await && !self.paid_for(peer, &id).await {
-                    self.report_refused(&id, exchange, peer, attempt);
                     self.return_ready_ticket(key, id, epoch);
                     return Ok(payment_required());
                 }
@@ -2672,7 +2698,6 @@ impl Engine {
                 // arrives meanwhile cannot slip past it.
                 let refusal = self.ready_refusal(peer, model, &id);
                 if !matches!(refusal, Ok(None)) {
-                    self.report_refused(&id, exchange, peer, attempt);
                     self.return_ready_ticket(key, id, epoch);
                     return refusal.map(|refusal| refusal.unwrap_or_else(payment_required));
                 }
