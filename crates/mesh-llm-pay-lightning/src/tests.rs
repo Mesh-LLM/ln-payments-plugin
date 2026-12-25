@@ -1626,6 +1626,72 @@ async fn buying_off_recovers_only_what_was_paid_or_sent_and_quotes_nothing() {
     assert!(replies.is_empty(), "{replies:?}");
 }
 
+/// Which records a reconnect with buying off recovers: the one already sent and
+/// the one whose deposit is paid, not an unused ticket that cost nothing.
+#[tokio::test]
+async fn a_reconnect_with_buying_off_leaves_a_free_unused_ticket_alone() {
+    let mut f = Fixture::new();
+    let other = "zzz-paid";
+    f.seller
+        .service
+        .ledger
+        .set_pricing(other, Some(&price()))
+        .unwrap();
+    f.buyer.buying.insert(other.into(), price());
+    f.buyer.ask("seller", other);
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m, Message::Admission { terms, .. } if terms.model == other))
+        .unwrap();
+    let Message::Admission { ref terms, .. } = admission else {
+        panic!("not admission")
+    };
+    let owed = terms.id.clone();
+    f.buyer.channel("seller", admission).await.unwrap();
+    // One exchange sent and unsettled, then a free warm ticket left unused.
+    f.dispatch_as("first").await;
+    let (_, replies) = f
+        .seller
+        .replenish(&gate("first", "buyer"))
+        .await
+        .unwrap()
+        .unwrap();
+    let warm = replies
+        .into_iter()
+        .find(|m| matches!(m, Message::Admission { terms, .. } if terms.model == "model"))
+        .unwrap();
+    let Message::Admission { ref terms, .. } = warm else {
+        panic!("not admission")
+    };
+    assert_eq!(terms.deposit_msat, 0);
+    let free = terms.id.clone();
+    f.buyer.channel("seller", warm).await.unwrap();
+    exhaust_budget(&f).await;
+    f.buyer.peer_down("seller");
+    let messages = f.buyer.peer_up("seller").await.unwrap();
+    let recovered: Vec<&String> = messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Recover { id } => Some(id),
+            _ => None,
+        })
+        .collect();
+    let paid: Vec<&String> = messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Paid { id } => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paid, [&owed]);
+    assert_eq!(recovered.len(), 2, "{messages:?}");
+    assert!(recovered.contains(&&owed) && !recovered.contains(&&free));
+}
+
 #[tokio::test]
 async fn a_waiter_is_refused_as_soon_as_another_takes_the_one_paid_ticket() {
     let f = Fixture::new();
