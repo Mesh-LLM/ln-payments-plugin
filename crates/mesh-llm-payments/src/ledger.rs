@@ -617,6 +617,35 @@ impl Ledger {
         )?)
     }
 
+    /// Whether today's budget still has room once request `id`'s own deposit
+    /// is left out of it, so that deposit, not yet failed, is why nothing is
+    /// left. False for a request with no deposit, or under free-only.
+    pub fn budget_covers_deposit(&self, id: &str, now_ms: u64) -> Result<bool> {
+        let policy = self.policy()?;
+        if policy.mode == ApprovalMode::FreeOnly {
+            return Ok(false);
+        }
+        let connection = self.lock()?;
+        let has_deposit: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM charges WHERE request_id=?1 AND segment=0
+                 AND state IN ('prepared', 'pending', 'succeeded'))",
+            [id],
+            |r| r.get(0),
+        )?;
+        if !has_deposit {
+            return Ok(false);
+        }
+        let settled = connection.query_row(
+            "SELECT COALESCE(SUM(total),0) FROM charges
+             WHERE state='succeeded' AND settled_day=?1
+               AND NOT (request_id=?2 AND segment=0)",
+            params![sql_amount(now_ms / DAY_MS)?, id],
+            |r| read_amount(r, 0),
+        )?;
+        let others = settled.saturating_add(pending_metered_deposits(&connection, id, now_ms)?);
+        Ok(others < policy.daily_budget_msat.unwrap_or(0))
+    }
+
     pub fn approve(&self, id: &str, now_ms: u64) -> Result<()> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;

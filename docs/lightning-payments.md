@@ -587,7 +587,9 @@ small requests at those rates bill a few msat; any positive amount still owed af
 The daily budget gates **new admissions** using only recorded successful
 payments settled today, including actual fees. Pending/prepared payments do not
 reduce that allowance. Already-admitted work finishes and settles at its frozen
-prices even when other work has exhausted the daily allowance. Concurrent work
+prices even when other work has exhausted the daily allowance. A deposit is part of
+the admission it pays for: a ticket whose own deposit used up the allowance is
+still dispatched. Concurrent work
 can overshoot: this is an eventually consistent admission limit, not a hard
 wallet ceiling. There are no per-request inference spending caps or prompt
 estimates, and wallet balance is not checked before admission. Legacy
