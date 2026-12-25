@@ -679,6 +679,21 @@ impl Ledger {
         Ok(ids.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Whether `peer` has a request sent to it that is not yet settled.
+    pub fn has_dispatched_metered_admission(&self, peer: &str) -> Result<bool> {
+        Ok(self.lock()?.query_row(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM requests r
+                 JOIN settings d ON d.key = 'metered-dispatched/' || r.id
+                 WHERE r.state = 'approved'
+                   AND json_extract(r.terms, '$.peer') = ?1
+             )",
+            [peer],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Whether today's budget still has room once request `id`'s own deposit
     /// is left out of it, so that deposit, not yet failed, is why nothing is
     /// left. False for a request with no deposit, or under free-only.

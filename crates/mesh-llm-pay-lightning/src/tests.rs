@@ -1692,6 +1692,31 @@ async fn a_reconnect_with_buying_off_leaves_a_free_unused_ticket_alone() {
     assert!(recovered.contains(&&owed) && !recovered.contains(&&free));
 }
 
+/// A request already sent is still settled after a reconnect with buying off,
+/// also for a seller outside `buy_peers`.
+#[tokio::test]
+async fn a_reconnect_with_buying_off_recovers_a_dispatched_request() {
+    let mut f = Fixture::new();
+    let id = f.dispatch().await;
+    f.buyer
+        .service
+        .ledger
+        .set_policy(&Policy {
+            mode: ApprovalMode::FreeOnly,
+            ..Default::default()
+        })
+        .unwrap();
+    f.buyer.buy_peers.clear();
+    f.buyer.peer_down("seller");
+    assert!(f.buyer.recovers_on_peer_up("seller"));
+    assert!(!f.buyer.recovers_on_peer_up("stranger"));
+    let messages = f.buyer.peer_up("seller").await.unwrap();
+    assert!(
+        matches!(&messages[..], [Message::Recover { id: recovered }] if recovered == &id),
+        "{messages:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_waiter_is_refused_as_soon_as_another_takes_the_one_paid_ticket() {
     let f = Fixture::new();

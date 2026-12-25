@@ -1813,6 +1813,22 @@ impl Engine {
         Ok(replies)
     }
 
+    fn has_dispatched(&self, peer: &str) -> bool {
+        self.service
+            .ledger
+            .has_dispatched_metered_admission(peer)
+            .unwrap_or_else(|error| {
+                crate::diagnostics::record_error(&error);
+                false
+            })
+    }
+
+    /// Whether a connection to `peer` starts its recovery: a seller this node
+    /// buys from, or one that was sent a request still unsettled.
+    pub fn recovers_on_peer_up(&self, peer: &str) -> bool {
+        self.buy_peers.contains(peer) || self.has_dispatched(peer)
+    }
+
     pub async fn peer_up(&self, peer: &str) -> Result<Vec<Message>> {
         self.peer_up_for(peer, None).await
     }
@@ -1822,10 +1838,11 @@ impl Engine {
     pub async fn peer_up_for(&self, peer: &str, model: Option<&str>) -> Result<Vec<Message>> {
         // A name no seller would accept in a Hello is never asked for.
         let model = model.filter(|model| model.len() <= MODEL_NAME_BYTES);
-        // With buying off, only the tickets already paid for are recovered:
+        // With buying off, only what was already sent or paid for is recovered:
         // nothing is asked for.
         let enabled = self.buyer_enabled(peer).await;
-        if !enabled && self.paid_tickets(peer, None).await.is_empty() {
+        if !enabled && !self.has_dispatched(peer) && self.paid_tickets(peer, None).await.is_empty()
+        {
             return Ok(vec![]);
         }
         // Only discovery/reconnect reconciles uncertain submissions. Holding this
