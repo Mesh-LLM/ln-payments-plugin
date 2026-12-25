@@ -1674,6 +1674,20 @@ impl Engine {
         }
         paid
     }
+    /// `Paid` again for each owed ticket not yet ready: the seller answers
+    /// with `Ready`, and nothing is paid.
+    async fn repeat_paid(&self, peer: &str) -> Vec<Message> {
+        let ids = self.paid_tickets(peer, None).await;
+        let ready = self.ready_ids.lock_unpoisoned();
+        ids.into_iter()
+            .filter(|id| {
+                !ready
+                    .iter()
+                    .any(|((seller, _), queue)| seller == peer && queue.contains(id))
+            })
+            .map(|id| Message::Paid { id })
+            .collect()
+    }
     /// The most one admission with `peer` may cost, or why it is refused. The
     /// seller's rates are bounded by the model's configured ceiling when there
     /// is one, else by the spending policy's rate ceiling. Rates above it are
@@ -1806,12 +1820,7 @@ impl Engine {
         // With buying off, only the tickets already paid for are recovered:
         // nothing is asked for.
         let enabled = self.buyer_enabled(peer).await;
-        let owed = if enabled {
-            Vec::new()
-        } else {
-            self.paid_tickets(peer, None).await
-        };
-        if !enabled && owed.is_empty() {
+        if !enabled && self.paid_tickets(peer, None).await.is_empty() {
             return Ok(vec![]);
         }
         // Only discovery/reconnect reconciles uncertain submissions. Holding this
@@ -1820,7 +1829,8 @@ impl Engine {
         let _handshake = self.connected.handshake.lock().await;
         let Some(epoch) = self.connected.begin(peer) else {
             if !enabled {
-                return Ok(vec![]);
+                // Such as a ticket given back after this connection recovered.
+                return Ok(self.repeat_paid(peer).await);
             }
             // Connected already: quote again after a failed deposit, when a
             // cached `Unpriced` entry expired, or when this is the first
@@ -1834,6 +1844,8 @@ impl Engine {
             }
             return Ok(vec![]);
         };
+        // The budget may have run out while waiting for the lock.
+        let enabled = enabled && self.buyer_enabled(peer).await;
         let added = model.filter(|model| enabled && self.ask(peer, model));
         if enabled {
             self.requote.lock_unpoisoned().remove(peer);
@@ -1890,7 +1902,9 @@ impl Engine {
         }
         // `Recover` says nothing of an admission still pending; a repeated
         // `Paid` makes the seller send `Ready` for its unspent ticket again.
-        messages.extend(owed.into_iter().map(|id| Message::Paid { id }));
+        if !enabled {
+            messages.extend(self.repeat_paid(peer).await);
+        }
         if !self.connected.complete(peer, epoch) {
             // `peer_down` cleared the scope while this handshake ran: do not leave
             // this handshake's model in it for the next connection.
@@ -2598,6 +2612,11 @@ impl Engine {
             {
                 return Ok(payment_required());
             }
+            if !self.buyer_enabled(peer).await
+                && self.paid_tickets(peer, Some(model)).await.is_empty()
+            {
+                return Ok(payment_required());
+            }
             if let Some(refusal) = self.rate_refusal(peer, model)? {
                 self.report_refused_route(peer, model, exchange, attempt);
                 return Ok(refusal);
@@ -2699,6 +2718,8 @@ impl Engine {
                     return Ok(payment_required());
                 }
                 self.release_buyer_admission(peer, model, &id);
+                // Others waiting for this ticket have nothing left to wait for.
+                self.changed.notify_waiters();
                 return Ok(OpenAiExchangeDecision::default());
             }
             if self.is_buyer_unpriced(peer, model) {

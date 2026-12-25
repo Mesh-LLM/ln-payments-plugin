@@ -591,7 +591,7 @@ that allowance. Already-admitted work finishes and settles at its frozen
 prices even when other work has exhausted the daily allowance. A deposit is part of
 the admission it pays for: a ticket whose own deposit used up the allowance is
 still dispatched, also when the request arrives before the seller's `Ready` or
-after a reconnect, without any new payment. Concurrent work
+after a reconnect, without paying another deposit. Concurrent work
 can overshoot: this is an eventually consistent admission limit, not a hard
 wallet ceiling. There are no per-request inference spending caps or prompt
 estimates, and wallet balance is not checked before admission. Legacy

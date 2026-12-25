@@ -1585,11 +1585,47 @@ async fn a_reconnect_recovers_the_paid_ticket_on_a_used_up_budget() {
     let (decision, ()) = tokio::join!(wait, arrive);
     assert_eq!(decision.unwrap().decision, Decision::Abstain);
     assert!(f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
-    // A connected peer is not asked for anything while buying is off.
+}
+
+/// A ticket given back after the connection recovered is not in the ready
+/// queue: the next request repeats `Paid` for it, and asks for nothing.
+#[tokio::test]
+async fn a_connected_peer_owing_a_ticket_is_sent_paid_and_no_quote() {
+    let f = Fixture::new();
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let (id, _ready) = last_deposit(&f).await;
     f.buyer.requote.lock_unpoisoned().insert("seller".into());
-    let again = f.buyer.peer_up_for("seller", Some("other")).await.unwrap();
-    assert!(again.is_empty());
+    let messages = f.buyer.peer_up_for("seller", Some("other")).await.unwrap();
+    assert!(
+        matches!(&messages[..], [Message::Paid { id: paid }] if paid == &id),
+        "{messages:?}"
+    );
     assert!(f.buyer.requote.lock_unpoisoned().contains("seller"));
+}
+
+#[tokio::test]
+async fn a_waiter_is_refused_as_soon_as_another_takes_the_one_paid_ticket() {
+    let f = Fixture::new();
+    let (_, ready) = last_deposit(&f).await;
+    let wait = || {
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(20))
+    };
+    let arrive = async {
+        tokio::task::yield_now().await;
+        for message in ready {
+            f.buyer.channel("seller", message).await.unwrap();
+        }
+    };
+    let started = tokio::time::Instant::now();
+    let (first, second, ()) = tokio::join!(wait(), wait(), arrive);
+    let mut statuses = [first.unwrap().status, second.unwrap().status];
+    statuses.sort();
+    assert_eq!(statuses, [None, Some(402)]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "no wait"
+    );
 }
 
 #[tokio::test]
