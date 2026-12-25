@@ -253,6 +253,16 @@ impl Ledger {
         Ok(())
     }
 
+    /// Record that admission `id`'s deposit is being reported; true only for
+    /// the call that records it, so no restart or second exchange reports it.
+    pub fn first_deposit_report(&self, id: &str) -> Result<bool> {
+        let inserted = self.lock()?.execute(
+            "INSERT OR IGNORE INTO settings(key,value) VALUES (?1,'')",
+            [format!("metered-deposit-reported/{id}")],
+        )?;
+        Ok(inserted == 1)
+    }
+
     /// Atomically retain the first validated buyer outcome, including zero-charge outcomes.
     pub(crate) fn pin_buyer_settlement(
         &self,
@@ -586,10 +596,12 @@ impl Ledger {
             .is_some())
     }
 
-    /// Whether the ledger holds an approved, undispatched metered buyer
-    /// admission for `(peer, model)` that the seller may still honor (either a
-    /// zero-deposit warm admission or one whose deposit was started or paid).
-    pub fn has_open_metered_admission(&self, peer: &str, model: &str) -> Result<bool> {
+    /// Whether the ledger holds an approved metered buyer admission for
+    /// `(peer, model)` that the seller may still honor: one dispatched and not
+    /// yet finished, or one still to be dispatched (a zero-deposit warm
+    /// admission, or one whose deposit was started or paid). One query, so a
+    /// ticket moving between the two states is seen in either.
+    pub fn has_unfinished_metered_admission(&self, peer: &str, model: &str) -> Result<bool> {
         Ok(self.lock()?.query_row(
             "SELECT EXISTS(
                  SELECT 1
@@ -598,12 +610,12 @@ impl Ledger {
                  WHERE r.state = 'approved'
                    AND json_extract(r.terms, '$.peer') = ?1
                    AND json_extract(r.terms, '$.model') = ?2
-                   AND NOT EXISTS (
-                       SELECT 1 FROM settings d
-                       WHERE d.key = 'metered-dispatched/' || r.id
-                   )
                    AND (
-                       CAST(json_extract(s.value, '$.deposit_msat') AS INTEGER) = 0
+                       EXISTS (
+                           SELECT 1 FROM settings d
+                           WHERE d.key = 'metered-dispatched/' || r.id
+                       )
+                       OR CAST(json_extract(s.value, '$.deposit_msat') AS INTEGER) = 0
                        OR EXISTS (
                            SELECT 1 FROM charges c
                            WHERE c.request_id = r.id
@@ -615,6 +627,35 @@ impl Ledger {
             params![peer, model],
             |r| r.get(0),
         )?)
+    }
+
+    /// Whether today's budget still has room once request `id`'s own deposit
+    /// is left out of it, so that deposit, not yet failed, is why nothing is
+    /// left. False for a request with no deposit, or under free-only.
+    pub fn budget_covers_deposit(&self, id: &str, now_ms: u64) -> Result<bool> {
+        let policy = self.policy()?;
+        if policy.mode == ApprovalMode::FreeOnly {
+            return Ok(false);
+        }
+        let connection = self.lock()?;
+        let has_deposit: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM charges WHERE request_id=?1 AND segment=0
+                 AND state IN ('prepared', 'pending', 'succeeded'))",
+            [id],
+            |r| r.get(0),
+        )?;
+        if !has_deposit {
+            return Ok(false);
+        }
+        let settled = connection.query_row(
+            "SELECT COALESCE(SUM(total),0) FROM charges
+             WHERE state='succeeded' AND settled_day=?1
+               AND NOT (request_id=?2 AND segment=0)",
+            params![sql_amount(now_ms / DAY_MS)?, id],
+            |r| read_amount(r, 0),
+        )?;
+        let others = settled.saturating_add(pending_metered_deposits(&connection, id, now_ms)?);
+        Ok(others < policy.daily_budget_msat.unwrap_or(0))
     }
 
     pub fn approve(&self, id: &str, now_ms: u64) -> Result<()> {

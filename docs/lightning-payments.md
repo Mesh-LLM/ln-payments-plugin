@@ -584,10 +584,13 @@ Enabling `wallet pricing MODEL` without explicit rates uses 500 input and 1500
 output msat per million tokens;
 small requests at those rates bill a few msat; any positive amount still owed after the deposit is raised to the 1 sat payment floor.
 
-The daily budget gates **new admissions** using only recorded successful
-payments settled today, including actual fees. Pending/prepared payments do not
-reduce that allowance. Already-admitted work finishes and settles at its frozen
-prices even when other work has exhausted the daily allowance. Concurrent work
+The daily budget gates **new admissions** on recorded successful payments
+settled today, including actual fees, plus the deposits still reserved for open
+admissions and not yet settled. Other pending/prepared payments do not reduce
+that allowance. Already-admitted work finishes and settles at its frozen
+prices even when other work has exhausted the daily allowance. A deposit is part of
+the admission it pays for: a ticket whose own deposit used up the allowance is
+still dispatched. Concurrent work
 can overshoot: this is an eventually consistent admission limit, not a hard
 wallet ceiling. There are no per-request inference spending caps or prompt
 estimates, and wallet balance is not checked before admission. Legacy
@@ -1037,6 +1040,13 @@ admission (zero for an abandoned request), not the sum of debits. The deposit
 settlement event can arrive after output or even after `final_accounted`,
 because the deposit payment runs concurrently with the exchange. Recovery
 emits no events.
+
+When the buyer refuses an exchange while holding a ticket whose deposit
+succeeded, that exchange reports `terms_accepted` and the two deposit events,
+because the money has moved; the exchange that later spends the ticket reports
+no deposit. A restart does not report it again. It can lose events still
+queued, and a seller that received a deposit whose request was never
+dispatched to it reports nothing.
 
 The terms digest is lowercase SHA-256 over checked JCS JSON using the existing
 host `request_body_digest` helper, applied to the object containing exactly

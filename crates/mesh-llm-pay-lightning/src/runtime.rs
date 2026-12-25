@@ -435,7 +435,10 @@ async fn run_with_setup(
                     && let Some(peer) = event["target_peer_id"].as_str()
                 {
                     let model = event["model"].as_str().unwrap_or_default();
+                    let exchange = event["exchange_id"].as_str();
+                    let attempt = event["attempt"].as_u64();
                     if let Some(decision) = engine.buyer_refusal(peer, model).await {
+                        engine.report_refused_route(peer, model, exchange, attempt);
                         return Ok(decision);
                     }
                     // Rates already refused above the ceiling: answer at once,
@@ -444,6 +447,7 @@ async fn run_with_setup(
                         .rate_refusal(peer, model)
                         .map_err(|error| internal_hook_error(&event, error))?
                     {
+                        engine.report_refused_route(peer, model, exchange, attempt);
                         return Ok(decision);
                     }
                     let result = buyer_dispatch(&engine, peer, &event, &mut context).await;

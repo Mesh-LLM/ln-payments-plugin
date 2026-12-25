@@ -520,6 +520,8 @@ enum PayerState {
 struct PayerLifecycle {
     active: BoundedMap<PayerState>,
     closed: BoundedMap<()>,
+    /// Exchanges that refused an admission before its deposit result was in.
+    refused: BoundedMap<PayerDispatch>,
 }
 
 fn payer_dispatch_events(exchange: &Exchange, admission: &PayerAdmission) -> Vec<Option<Event>> {
@@ -528,6 +530,29 @@ fn payer_dispatch_events(exchange: &Exchange, admission: &PayerAdmission) -> Vec
         events.push(exchange.invoice(0, invoice));
         events.extend(payment.iter().map(|payment| exchange.settled(0, payment)));
     }
+    events
+}
+
+/// The events of a paid deposit whose admission `refused` turned away, marking
+/// it published. None for a deposit not known to have succeeded.
+fn refused_events(refused: &PayerDispatch, admission: &mut PayerAdmission) -> Vec<Option<Event>> {
+    let paid = matches!(
+        &admission.deposit,
+        Some((_, Some(payment))) if payment.status == PaymentStatus::Succeeded
+    );
+    let exchange = Exchange::with_target(
+        Role::Payer,
+        &refused.exchange_id,
+        &admission.terms,
+        refused.target_peer_id.clone(),
+        refused.attempt,
+    );
+    let Some(exchange) = exchange.filter(|_| paid) else {
+        return Vec::new();
+    };
+    let events = payer_dispatch_events(&exchange, admission);
+    admission.deposit = None;
+    admission.deposit_published = true;
     events
 }
 
@@ -600,6 +625,9 @@ impl<V> BoundedMap<V> {
     }
 }
 
+/// Whether this is the first report of an admission's paid deposit.
+type FirstReport = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// The node's lifecycle publisher and the evidence held until an admission
 /// is bound to an exchange. Nothing is queued before the plugin initializes.
 #[derive(Default)]
@@ -611,6 +639,7 @@ pub struct Lifecycle {
     provider_open: Mutex<BoundedMap<Exchange>>,
     /// Events dropped because the queue was full or closed.
     dropped: Arc<AtomicU64>,
+    first_report: OnceLock<FirstReport>,
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -702,6 +731,32 @@ impl Lifecycle {
         }
     }
 
+    /// Publish a `refusal`'s report of admission `id`'s deposit, then the
+    /// `dispatch` events. A deposit reported before drops the whole refusal
+    /// report, and only the deposit from the dispatch.
+    fn emit_payer(&self, id: &str, refusal: Vec<Option<Event>>, mut dispatch: Vec<Option<Event>>) {
+        let paid = refusal
+            .iter()
+            .chain(&dispatch)
+            .flatten()
+            .any(|e| e.phase == "input_settlement_observed");
+        let reported = paid
+            && self.sender.get().is_some()
+            && self.first_report.get().is_some_and(|first| !first(id));
+        if reported {
+            dispatch.retain(|e| e.as_ref().is_none_or(|e| e.segment != Some(0)));
+        } else {
+            self.emit(refusal);
+        }
+        self.emit(dispatch);
+    }
+
+    /// Ask `first` before reporting a paid deposit; it answers true once per
+    /// admission.
+    pub fn report_deposits_once(&self, first: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        let _ = self.first_report.set(Box::new(first));
+    }
+
     /// Payer: an admission was accepted and its deposit (if any) submitted.
     /// If the ticket was already dispatched (or even settled) before the
     /// deposit payment returned, replay the buffered lifecycle events in order.
@@ -718,10 +773,14 @@ impl Lifecycle {
             deposit_published: false,
         };
         let mut events = Vec::new();
+        let mut refusal = Vec::new();
         {
             let mut payer = lock_unpoisoned(&self.payer);
             if payer.closed.contains_key(&terms.id) {
                 return;
+            }
+            if let Some(refused) = payer.refused.remove(&terms.id) {
+                refusal = refused_events(&refused, &mut admission);
             }
             match payer.active.remove(&terms.id) {
                 None => {
@@ -771,7 +830,41 @@ impl Lifecycle {
                 }
             }
         }
-        self.emit(events);
+        self.emit_payer(&terms.id, refusal, events);
+    }
+
+    /// Payer: the buyer refused `exchange_id` while holding admission `id`,
+    /// whose deposit is paid. The money moved, so report it there, once.
+    pub fn payer_deposit_refused(
+        &self,
+        id: &str,
+        exchange_id: &str,
+        target_peer_id: Option<&str>,
+        attempt: Option<u64>,
+    ) {
+        let refused = PayerDispatch {
+            exchange_id: exchange_id.into(),
+            target_peer_id: target_peer_id.map(str::to_owned),
+            attempt,
+        };
+        let mut events = Vec::new();
+        {
+            let mut payer = lock_unpoisoned(&self.payer);
+            if payer.closed.contains_key(id) {
+                return;
+            }
+            match payer.active.remove(id) {
+                Some(PayerState::Admitted(mut admission)) => {
+                    events.extend(refused_events(&refused, &mut admission));
+                    payer.active.insert(id, PayerState::Admitted(admission));
+                }
+                Some(state) => payer.active.insert(id, state),
+                // The first refusal keeps the report.
+                None if payer.refused.contains_key(id) => {}
+                None => payer.refused.insert(id, refused),
+            }
+        }
+        self.emit_payer(id, events, Vec::new());
     }
 
     /// Payer: admission `id` is spent on `exchange_id`, the buyer's own
@@ -827,7 +920,7 @@ impl Lifecycle {
                 }
             }
         }
-        self.emit(events);
+        self.emit_payer(id, Vec::new(), events);
     }
 
     /// Payer: an admission claimed for a route the host never dispatched is
