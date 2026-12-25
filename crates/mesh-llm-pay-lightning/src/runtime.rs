@@ -408,7 +408,6 @@ async fn run_with_setup(
                     engine.peer_down(&peer.peer_id);
                 }
                 if event.kind == mesh_llm_plugin::proto::mesh_event::Kind::PeerUp as i32
-                    && engine.cap_msat > 0
                     && let Some(peer) = event.peer
                     && engine.recovers_on_peer_up(&peer.peer_id)
                 {

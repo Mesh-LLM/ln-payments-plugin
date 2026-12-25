@@ -1693,11 +1693,25 @@ async fn a_reconnect_with_buying_off_leaves_a_free_unused_ticket_alone() {
 }
 
 /// A request already sent is still settled after a reconnect with buying off,
-/// also for a seller outside `buy_peers`.
+/// also with the default cap and for a seller outside `buy_peers`; nothing new
+/// is paid for.
 #[tokio::test]
-async fn a_reconnect_with_buying_off_recovers_a_dispatched_request() {
+async fn a_reconnect_with_buying_off_settles_a_dispatched_request() {
     let mut f = Fixture::new();
     let id = f.dispatch().await;
+    assert_eq!(
+        f.seller.gate(&gate("sent", "buyer")).unwrap().decision,
+        Decision::Allow
+    );
+    // The bill is lost on the way.
+    f.seller
+        .terminal(&terminal(
+            "sent",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
     f.buyer
         .service
         .ledger
@@ -1706,15 +1720,34 @@ async fn a_reconnect_with_buying_off_recovers_a_dispatched_request() {
             ..Default::default()
         })
         .unwrap();
-    f.buyer.buy_peers.clear();
+    f.buyer.cap_msat = 0;
+    f.buyer.buy_peers = BTreeSet::from(["other".into()]);
     f.buyer.peer_down("seller");
     assert!(f.buyer.recovers_on_peer_up("seller"));
     assert!(!f.buyer.recovers_on_peer_up("stranger"));
+    assert!(!f.buyer.recovers_on_peer_up("other"));
+    let sends = f.network.sends.load(Ordering::SeqCst);
+    // `buy_peers` no longer lists the seller, so it gets nothing but recovery.
+    f.buyer.buy_peers.clear();
     let messages = f.buyer.peer_up("seller").await.unwrap();
     assert!(
         matches!(&messages[..], [Message::Recover { id: recovered }] if recovered == &id),
         "{messages:?}"
     );
+    let bill = f
+        .seller
+        .channel("buyer", copy(&messages[0]))
+        .await
+        .unwrap()
+        .remove(0);
+    let paid = f.buyer.channel("seller", bill).await.unwrap().remove(0);
+    for offer in f.seller.channel("buyer", paid).await.unwrap() {
+        // The seller's usual next offer is not taken up.
+        let replies = f.buyer.channel("seller", offer).await.unwrap_or_default();
+        assert!(replies.is_empty(), "{replies:?}");
+    }
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), sends + 1);
+    assert!(!f.buyer.recovers_on_peer_up("seller"));
 }
 
 #[tokio::test]

@@ -1823,10 +1823,11 @@ impl Engine {
             })
     }
 
-    /// Whether a connection to `peer` starts its recovery: a seller this node
-    /// buys from, or one that was sent a request still unsettled.
+    /// Whether a connection to `peer` starts its recovery: a configured seller
+    /// this node buys from, or one that was sent a request still unsettled,
+    /// whatever the cap says now.
     pub fn recovers_on_peer_up(&self, peer: &str) -> bool {
-        self.buy_peers.contains(peer) || self.has_dispatched(peer)
+        (self.cap_msat > 0 && self.buy_peers.contains(peer)) || self.has_dispatched(peer)
     }
 
     pub async fn peer_up(&self, peer: &str) -> Result<Vec<Message>> {
