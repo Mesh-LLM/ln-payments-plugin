@@ -253,29 +253,14 @@ impl Ledger {
         Ok(())
     }
 
-    /// Take, for `owner`, the one report of admission `id`'s deposit; true when
-    /// `owner` holds it. A request with no live deposit has nothing to own.
-    pub fn claim_deposit_report(&self, id: &str, owner: &str) -> Result<bool> {
-        let connection = self.lock()?;
-        let has_deposit: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM charges WHERE request_id=?1 AND segment=0
-                 AND state IN ('prepared', 'pending', 'succeeded'))",
-            [id],
-            |r| r.get(0),
+    /// Record that admission `id`'s deposit is being reported; true only for
+    /// the call that records it, so no restart or second exchange reports it.
+    pub fn first_deposit_report(&self, id: &str) -> Result<bool> {
+        let inserted = self.lock()?.execute(
+            "INSERT OR IGNORE INTO settings(key,value) VALUES (?1,'')",
+            [format!("metered-deposit-reported/{id}")],
         )?;
-        if !has_deposit {
-            return Ok(true);
-        }
-        let key = format!("metered-deposit-exchange/{id}");
-        connection.execute(
-            "INSERT OR IGNORE INTO settings(key,value) VALUES (?1,?2)",
-            params![key, owner],
-        )?;
-        let stored: String =
-            connection.query_row("SELECT value FROM settings WHERE key=?", [&key], |r| {
-                r.get(0)
-            })?;
-        Ok(stored == owner)
+        Ok(inserted == 1)
     }
 
     /// Atomically retain the first validated buyer outcome, including zero-charge outcomes.

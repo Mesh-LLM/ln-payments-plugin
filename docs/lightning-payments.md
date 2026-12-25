@@ -1045,7 +1045,8 @@ When the buyer refuses an exchange while holding a ticket whose deposit
 succeeded, that exchange reports `terms_accepted` and the two deposit events,
 because the money has moved; the exchange that later spends the ticket reports
 no deposit. A restart does not report it again. It can lose events still
-queued, and the seller reports nothing for a ticket that never reached it.
+queued, and a seller that received a deposit whose request was never
+dispatched to it reports nothing.
 
 The terms digest is lowercase SHA-256 over checked JCS JSON using the existing
 host `request_body_digest` helper, applied to the object containing exactly

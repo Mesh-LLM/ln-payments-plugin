@@ -506,6 +506,22 @@ pub struct Engine {
     pub buying: BTreeMap<String, Pricing>,
     pub buy_peers: BTreeSet<String>,
 }
+/// A lifecycle publisher that reports each paid deposit once, as the ledger
+/// records it. A ledger that cannot say reports nothing.
+fn deposit_once_lifecycle(service: &Arc<PaymentService>) -> lifecycle::Lifecycle {
+    let lifecycle = lifecycle::Lifecycle::default();
+    let service = service.clone();
+    lifecycle.report_deposits_once(move |id| {
+        service
+            .ledger
+            .first_deposit_report(id)
+            .unwrap_or_else(|error| {
+                crate::diagnostics::record_error(&error);
+                false
+            })
+    });
+    lifecycle
+}
 impl Engine {
     pub fn new(
         service: Arc<PaymentService>,
@@ -541,7 +557,7 @@ impl Engine {
             ready_ids: Default::default(),
             buyer_dispatch: std::sync::Mutex::new(BuyerDispatchState::new(WANTED_PEERS)),
             refused: Default::default(),
-            lifecycle: Default::default(),
+            lifecycle: deposit_once_lifecycle(&service),
             changed: Default::default(),
             receipt_schedule: Default::default(),
             service,
@@ -1897,30 +1913,16 @@ impl Engine {
         }
         Some(OpenAiExchangeDecision::default())
     }
-    /// Whether `exchange` is the one that reports ticket `id`'s deposit: the
-    /// first to take it, by refusing or by dispatching.
-    fn owns_deposit_report(&self, id: &str, exchange: &str, attempt: Option<u64>) -> bool {
-        let owner = serde_json::json!({"exchange_id": exchange, "attempt": attempt});
-        self.service
-            .ledger
-            .claim_deposit_report(id, &owner.to_string())
-            .unwrap_or_else(|error| {
-                crate::diagnostics::record_error(&error);
-                false
-            })
-    }
     /// Ticket `id` stays unspent because `exchange` was refused: report its paid
     /// deposit there.
     fn report_refused(&self, id: &str, exchange: Option<&str>, peer: &str, attempt: Option<u64>) {
-        if let Some(exchange) = exchange
-            && self.owns_deposit_report(id, exchange, attempt)
-        {
+        if let Some(exchange) = exchange {
             self.lifecycle
                 .payer_refused(id, exchange, Some(peer), attempt);
         }
     }
     /// `report_refused` for a route refused before any claim: the ticket it
-    /// would have spent is the one ready for `peer` and `model`.
+    /// would have spent is the first open one ready for `peer` and `model`.
     pub fn report_refused_route(
         &self,
         peer: &str,
@@ -1928,12 +1930,13 @@ impl Engine {
         exchange: Option<&str>,
         attempt: Option<u64>,
     ) {
-        let id = self
+        let ids: Vec<String> = self
             .ready_ids
             .lock_unpoisoned()
             .get(&(peer.to_owned(), model.to_owned()))
-            .and_then(|queue| queue.front().cloned());
-        if let Some(id) = id {
+            .map(|queue| queue.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Some(id) = ids.into_iter().find(|id| self.ticket_open(id)) {
             self.report_refused(&id, exchange, peer, attempt);
         }
     }
@@ -2094,23 +2097,16 @@ impl Engine {
                 }
                 id
             };
-            let still_open = self
-                .service
-                .ledger
-                .request_state(&id)
-                .ok()
-                .flatten()
-                .as_deref()
-                == Some("approved")
-                && !self
-                    .service
-                    .ledger
-                    .is_metered_dispatched(&id)
-                    .unwrap_or(false);
-            if still_open {
+            if self.ticket_open(&id) {
                 return Some(id);
             }
         }
+    }
+    /// Whether ticket `id` can still be spent.
+    fn ticket_open(&self, id: &str) -> bool {
+        let ledger = &self.service.ledger;
+        ledger.request_state(id).ok().flatten().as_deref() == Some("approved")
+            && !ledger.is_metered_dispatched(id).unwrap_or(false)
     }
     fn push_ready_ticket_front(&self, key: (String, String), id: String) {
         self.ready_ids
@@ -2196,6 +2192,8 @@ impl Engine {
         // Nothing left to spend, such as the one paid ticket another request
         // took: refuse payment, so the host tries the next seller.
         if !self.buyer_enabled(peer).await && !self.holds_paid_ticket(&key).await {
+            // The budget may have run out since the route was selected.
+            self.report_refused_route(peer, model, exchange, attempt);
             return Ok(payment_required());
         }
         let start = tokio::time::Instant::now();
@@ -2278,9 +2276,6 @@ impl Engine {
                                     .audit_by_exchange
                                     .touch(exchange, Vec::new)
                                     .push(id.clone());
-                            }
-                            if !self.owns_deposit_report(&id, exchange, attempt) {
-                                self.lifecycle.payer_deposit_reported(&id);
                             }
                             self.lifecycle
                                 .payer_dispatched(&id, exchange, Some(peer), attempt);

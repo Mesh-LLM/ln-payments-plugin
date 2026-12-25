@@ -522,8 +522,6 @@ struct PayerLifecycle {
     closed: BoundedMap<()>,
     /// Exchanges that refused an admission before its deposit result was in.
     refused: BoundedMap<PayerDispatch>,
-    /// Admissions whose deposit another exchange reports.
-    reported: BoundedMap<()>,
 }
 
 fn payer_dispatch_events(exchange: &Exchange, admission: &PayerAdmission) -> Vec<Option<Event>> {
@@ -627,6 +625,9 @@ impl<V> BoundedMap<V> {
     }
 }
 
+/// Whether this is the first report of an admission's paid deposit.
+type FirstReport = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// The node's lifecycle publisher and the evidence held until an admission
 /// is bound to an exchange. Nothing is queued before the plugin initializes.
 #[derive(Default)]
@@ -638,6 +639,7 @@ pub struct Lifecycle {
     provider_open: Mutex<BoundedMap<Exchange>>,
     /// Events dropped because the queue was full or closed.
     dropped: Arc<AtomicU64>,
+    first_report: OnceLock<FirstReport>,
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -729,6 +731,28 @@ impl Lifecycle {
         }
     }
 
+    /// Publish the payer's `events` for admission `id`, leaving out its paid
+    /// deposit when that was reported before.
+    fn emit_payer(&self, id: &str, mut events: Vec<Option<Event>>) {
+        let paid = events
+            .iter()
+            .flatten()
+            .any(|e| e.phase == "input_settlement_observed");
+        if paid
+            && self.sender.get().is_some()
+            && self.first_report.get().is_some_and(|first| !first(id))
+        {
+            events.retain(|e| e.as_ref().is_none_or(|e| e.segment != Some(0)));
+        }
+        self.emit(events);
+    }
+
+    /// Ask `first` before reporting a paid deposit; it answers true once per
+    /// admission.
+    pub fn report_deposits_once(&self, first: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        let _ = self.first_report.set(Box::new(first));
+    }
+
     /// Payer: an admission was accepted and its deposit (if any) submitted.
     /// If the ticket was already dispatched (or even settled) before the
     /// deposit payment returned, replay the buffered lifecycle events in order.
@@ -752,10 +776,6 @@ impl Lifecycle {
             }
             if let Some(refused) = payer.refused.remove(&terms.id) {
                 events.extend(refused_events(&refused, &mut admission));
-            }
-            if payer.reported.contains_key(&terms.id) {
-                admission.deposit = None;
-                admission.deposit_published = true;
             }
             match payer.active.remove(&terms.id) {
                 None => {
@@ -805,7 +825,7 @@ impl Lifecycle {
                 }
             }
         }
-        self.emit(events);
+        self.emit_payer(&terms.id, events);
     }
 
     /// Payer: the buyer refused `exchange_id` while holding admission `id`,
@@ -834,21 +854,12 @@ impl Lifecycle {
                     payer.active.insert(id, PayerState::Admitted(admission));
                 }
                 Some(state) => payer.active.insert(id, state),
+                // The first refusal keeps the report.
+                None if payer.refused.contains_key(id) => {}
                 None => payer.refused.insert(id, refused),
             }
         }
-        self.emit(events);
-    }
-
-    /// Payer: another exchange reports admission `id`'s deposit.
-    pub fn payer_deposit_reported(&self, id: &str) {
-        let mut payer = lock_unpoisoned(&self.payer);
-        payer.reported.insert(id, ());
-        if let Some(PayerState::Admitted(mut admission)) = payer.active.remove(id) {
-            admission.deposit = None;
-            admission.deposit_published = true;
-            payer.active.insert(id, PayerState::Admitted(admission));
-        }
+        self.emit_payer(id, events);
     }
 
     /// Payer: admission `id` is spent on `exchange_id`, the buyer's own
@@ -904,7 +915,7 @@ impl Lifecycle {
                 }
             }
         }
-        self.emit(events);
+        self.emit_payer(id, events);
     }
 
     /// Payer: an admission claimed for a route the host never dispatched is

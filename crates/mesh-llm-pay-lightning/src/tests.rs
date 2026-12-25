@@ -4659,6 +4659,35 @@ async fn a_refused_tickets_deposit_is_reported_there_and_only_once() {
 }
 
 #[tokio::test]
+async fn a_wait_entered_with_buying_off_reports_the_open_tickets_deposit() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    ready_ticket(&f).await;
+    // A closed ticket ahead of it in the queue is passed over.
+    f.buyer
+        .push_ready_ticket_front(("seller".into(), "model".into()), "closed".into());
+    f.buyer
+        .service
+        .ledger
+        .set_policy(&Policy {
+            mode: ApprovalMode::FreeOnly,
+            ..Default::default()
+        })
+        .unwrap();
+    let wait = f
+        .buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            Some("handshake"),
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+    assert!(wait.is_err());
+    assert_eq!(deposit_reports(&drain(&mut events)), ["handshake"]);
+}
+
+#[tokio::test]
 async fn a_restart_after_a_refusal_does_not_report_the_deposit_again() {
     let mut f = Fixture::new();
     let admission = f
@@ -4680,15 +4709,18 @@ async fn a_restart_after_a_refusal_does_not_report_the_deposit_again() {
     f.seller.channel("buyer", paid).await.unwrap();
     let ready = Message::Ready { id: id.clone() };
     f.buyer.channel("seller", copy(&ready)).await.unwrap();
+    let mut events = f.buyer.lifecycle.capture();
     f.buyer
         .report_refused_route("seller", "model", Some("refused"), Some(1));
-    // A new process knows only the ledger; the seller repeats its admission.
-    f.buyer.lifecycle = Default::default();
+    assert_eq!(deposit_reports(&drain(&mut events)), ["refused"]);
+    // A new process knows only the ledger; the seller repeats its admission,
+    // and the same attempt is refused again.
+    f.buyer.lifecycle = crate::deposit_once_lifecycle(&f.buyer.service);
     let mut events = f.buyer.lifecycle.capture();
-    // Even another attempt of the refused exchange does not report it again.
-    assert!(!f.buyer.owns_deposit_report(&id, "refused", Some(2)));
     f.buyer.channel("seller", admission).await.unwrap();
     f.buyer.channel("seller", ready).await.unwrap();
+    f.buyer
+        .report_refused_route("seller", "model", Some("refused"), Some(1));
     assert_eq!(wait_for(&f, "spender").await, Decision::Abstain);
     let seen = drain(&mut events);
     assert!(deposit_reports(&seen).is_empty(), "{seen:?}");
