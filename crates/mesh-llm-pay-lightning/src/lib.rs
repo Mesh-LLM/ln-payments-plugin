@@ -2150,9 +2150,14 @@ impl Engine {
     ) -> Result<OpenAiExchangeDecision> {
         let key = (peer.to_owned(), model.to_owned());
         ensure!(
-            self.buyer_enabled(peer).await || self.holds_paid_ticket(&key).await,
+            self.buy_peers.is_empty() || self.buy_peers.contains(peer),
             "seller not authorized"
         );
+        // Nothing left to spend, such as the one paid ticket another request
+        // took: refuse payment, so the host tries the next seller.
+        if !self.buyer_enabled(peer).await && !self.holds_paid_ticket(&key).await {
+            return Ok(payment_required());
+        }
         let start = tokio::time::Instant::now();
         let until = start + deadline;
         loop {

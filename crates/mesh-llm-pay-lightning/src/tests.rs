@@ -1445,6 +1445,23 @@ async fn ready_ticket(f: &Fixture) {
         .unwrap();
 }
 
+/// Two requests may both pass the route hook for one paid ticket: the one that
+/// finds it taken is refused payment, not failed.
+#[tokio::test]
+async fn a_second_request_for_the_one_paid_ticket_is_refused_payment() {
+    let f = Fixture::new();
+    ready_ticket(&f).await;
+    exhaust_budget(&f).await;
+    assert!(f.buyer.buyer_refusal("seller", "model").await.is_none());
+    assert!(f.buyer.buyer_refusal("seller", "model").await.is_none());
+    let wait = || {
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+    };
+    assert_eq!(wait().await.unwrap().decision, Decision::Abstain);
+    assert_eq!(wait().await.unwrap().status, Some(402));
+}
+
 #[tokio::test]
 async fn exhausted_budget_refuses_a_route_with_a_ticket_no_deposit_paid_for() {
     let f = Fixture::new();
@@ -1513,16 +1530,20 @@ async fn ready_ticket_is_not_claimed_once_policy_stops_buying() {
         .unwrap();
     // Policy changed after the ticket became ready: it is neither claimed nor
     // dispatched, and the route is refused.
-    assert!(
-        f.buyer
-            .buyer_wait(
-                "seller",
-                "model",
-                None,
-                std::time::Duration::from_millis(10)
-            )
-            .await
-            .is_err()
+    let waited = f
+        .buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            None,
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited.status, Some(402));
+    assert_eq!(
+        f.buyer.ready_ids.lock_unpoisoned()[&("seller".into(), "model".into())].len(),
+        1
     );
     assert_eq!(
         f.buyer
