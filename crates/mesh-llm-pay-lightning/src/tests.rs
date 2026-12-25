@@ -1308,8 +1308,30 @@ fn set_daily_budget(f: &Fixture, msat: u64) {
 #[tokio::test]
 async fn a_ticket_whose_deposit_used_up_the_budget_is_dispatched_and_settled() {
     let f = Fixture::new();
-    ready_ticket(&f).await;
-    exhaust_budget(&f).await;
+    // The reported boundary: the day's allowance is exactly the deposit.
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission { ref terms, .. } = admission else {
+        panic!("not admission")
+    };
+    let id = terms.id.clone();
+    set_daily_budget(&f, terms.deposit_msat);
+    let paid = f
+        .buyer
+        .channel("seller", admission)
+        .await
+        .unwrap()
+        .remove(0);
+    f.seller.channel("buyer", paid).await.unwrap();
+    f.buyer
+        .channel("seller", Message::Ready { id })
+        .await
+        .unwrap();
+    assert!(!f.buyer.buyer_enabled("seller").await);
     assert!(f.buyer.buyer_refusal("seller", "model").await.is_none());
     let decision = f
         .buyer
