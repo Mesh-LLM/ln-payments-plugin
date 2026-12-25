@@ -1886,24 +1886,19 @@ impl Engine {
         if self.holds_paid_ticket(&key).await {
             return None;
         }
-        // A ticket on its way to the seller: a second request let through now
-        // could reach it first and be served on that ticket.
-        if self
-            .buyer_dispatch
-            .lock_unpoisoned()
-            .dispatched
-            .map
-            .values()
-            .flatten()
-            .any(|ticket| ticket.peer == peer && ticket.model == model)
-        {
-            return Some(payment_required());
-        }
         if self.buyer_ready.lock_unpoisoned().contains(&key)
             || self
                 .service
                 .ledger
                 .has_open_metered_admission(peer, model)
+                .unwrap_or(true)
+            // Asked second: a ticket only ever moves from open to dispatched.
+            // A request let through while one is on its way could reach the
+            // seller first and be served on that ticket.
+            || self
+                .service
+                .ledger
+                .has_dispatched_metered_request(peer, model)
                 .unwrap_or(true)
         {
             return Some(payment_required());

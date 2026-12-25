@@ -1382,6 +1382,29 @@ async fn a_ticket_whose_deposit_used_up_the_budget_is_dispatched_and_settled() {
     );
 }
 
+#[tokio::test]
+async fn a_ticket_marked_dispatched_already_keeps_other_requests_off() {
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    exhaust_budget(&f).await;
+    // Between the claim's ledger mark and its in-memory bookkeeping.
+    assert_eq!(
+        f.buyer.pop_ready_ticket(&("seller".into(), "model".into())),
+        Some(id.clone())
+    );
+    f.buyer
+        .service
+        .ledger
+        .mark_metered_dispatched_with_audit(&id, false)
+        .unwrap();
+    let second = f.buyer.buyer_refusal("seller", "model").await.unwrap();
+    assert_eq!(second.status, Some(402));
+}
+
 /// Exhaust today's budget the way the live repro did: cap it at what is spent.
 async fn exhaust_budget(f: &Fixture) {
     let available = f

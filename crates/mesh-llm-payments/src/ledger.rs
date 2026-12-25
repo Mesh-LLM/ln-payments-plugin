@@ -617,6 +617,23 @@ impl Ledger {
         )?)
     }
 
+    /// Whether a buyer request with `peer` for `model` was dispatched and is
+    /// not yet finished.
+    pub fn has_dispatched_metered_request(&self, peer: &str, model: &str) -> Result<bool> {
+        Ok(self.lock()?.query_row(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM requests r
+                 JOIN settings d ON d.key = 'metered-dispatched/' || r.id
+                 WHERE r.state = 'approved'
+                   AND json_extract(r.terms, '$.peer') = ?1
+                   AND json_extract(r.terms, '$.model') = ?2
+             )",
+            params![peer, model],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Whether today's budget still has room once request `id`'s own deposit
     /// is left out of it, so that deposit, not yet failed, is why nothing is
     /// left. False for a request with no deposit, or under free-only.
