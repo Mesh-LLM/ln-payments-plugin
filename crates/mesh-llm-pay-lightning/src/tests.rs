@@ -1326,11 +1326,14 @@ async fn a_ticket_whose_deposit_used_up_the_budget_is_dispatched_and_settled() {
         .await
         .unwrap()
         .remove(0);
-    f.seller.channel("buyer", paid).await.unwrap();
-    f.buyer
-        .channel("seller", Message::Ready { id })
-        .await
-        .unwrap();
+    let ready = f.seller.channel("buyer", paid).await.unwrap();
+    assert!(
+        matches!(&ready[..], [Message::Ready { id: ready }] if ready == &id),
+        "{ready:?}"
+    );
+    for message in ready {
+        f.buyer.channel("seller", message).await.unwrap();
+    }
     assert!(!f.buyer.buyer_enabled("seller").await);
     assert!(f.buyer.buyer_refusal("seller", "model").await.is_none());
     let decision = f
@@ -1344,10 +1347,23 @@ async fn a_ticket_whose_deposit_used_up_the_budget_is_dispatched_and_settled() {
         .await
         .unwrap();
     assert_eq!(decision.decision, Decision::Abstain);
+    // While that ticket is on its way, another request may not overtake it.
+    let second = f.buyer.buyer_refusal("seller", "model").await.unwrap();
+    assert_eq!(second.status, Some(402));
     assert_eq!(
         f.seller.gate(&gate("seller-ex", "buyer")).unwrap().decision,
         Decision::Allow
     );
+    // And no new deposit is paid on the exhausted budget.
+    let next = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let sends = f.network.sends.load(Ordering::SeqCst);
+    assert!(f.buyer.channel("seller", next).await.is_err());
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), sends);
     let (_, settlement) = f
         .seller
         .terminal(&terminal(

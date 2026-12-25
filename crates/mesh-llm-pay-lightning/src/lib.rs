@@ -1886,6 +1886,19 @@ impl Engine {
         if self.holds_paid_ticket(&key).await {
             return None;
         }
+        // A ticket on its way to the seller: a second request let through now
+        // could reach it first and be served on that ticket.
+        if self
+            .buyer_dispatch
+            .lock_unpoisoned()
+            .dispatched
+            .map
+            .values()
+            .flatten()
+            .any(|ticket| ticket.peer == peer && ticket.model == model)
+        {
+            return Some(payment_required());
+        }
         if self.buyer_ready.lock_unpoisoned().contains(&key)
             || self
                 .service

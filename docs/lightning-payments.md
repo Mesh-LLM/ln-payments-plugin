@@ -584,9 +584,10 @@ Enabling `wallet pricing MODEL` without explicit rates uses 500 input and 1500
 output msat per million tokens;
 small requests at those rates bill a few msat; any positive amount still owed after the deposit is raised to the 1 sat payment floor.
 
-The daily budget gates **new admissions** using only recorded successful
-payments settled today, including actual fees, and the deposits of admissions
-still open. Other pending/prepared payments do not reduce that allowance. Already-admitted work finishes and settles at its frozen
+The daily budget gates **new admissions** on recorded successful payments
+settled today, including actual fees, plus the deposits still reserved for open
+admissions and not yet settled. Other pending/prepared payments do not reduce
+that allowance. Already-admitted work finishes and settles at its frozen
 prices even when other work has exhausted the daily allowance. A deposit is part of
 the admission it pays for: a ticket whose own deposit used up the allowance is
 still dispatched. Concurrent work
