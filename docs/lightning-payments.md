@@ -1043,9 +1043,12 @@ because the deposit payment runs concurrently with the exchange. Recovery
 emits no events.
 
 When the buyer refuses an exchange while holding a ticket whose deposit
-succeeded, whether or not the seller's `Ready` has arrived, that exchange reports `terms_accepted` and the two deposit events,
+succeeded, whether or not the seller's `Ready` has arrived, or its wait
+fails, that exchange reports `terms_accepted` and the two deposit events,
 because the money has moved; the exchange that later spends the ticket reports
-no deposit. A restart does not report it again. It can lose events still
+no deposit. A deposit still pending then is reported there if the wallet later
+confirms it, and one refused exchange can report several such tickets.
+A restart does not report it again. It can lose events still
 queued, and a seller that received a deposit whose request was never
 dispatched to it reports nothing.
 

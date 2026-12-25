@@ -4963,6 +4963,30 @@ async fn a_wait_that_times_out_reports_the_paid_deposit() {
     assert_eq!(deposit_reports(&drain(&mut events)), ["expired"]);
 }
 
+/// A wait that fails reports the deposit too, and keeps its error.
+#[tokio::test]
+async fn a_failed_wait_reports_the_paid_deposit() {
+    let mut f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    ready_ticket(&f).await;
+    f.buyer.buy_peers.clear();
+    f.buyer.buy_peers.insert("other".into());
+    let waited = f
+        .buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            Some("failed"),
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+    assert!(
+        waited.is_err_and(|error| error.to_string() == "seller not authorized"),
+        "the error is kept"
+    );
+    assert_eq!(deposit_reports(&drain(&mut events)), ["failed"]);
+}
+
 /// A disconnect empties the ready queue; the ledger still holds the ticket.
 #[tokio::test]
 async fn a_refusal_after_a_disconnect_reports_the_paid_deposit() {
