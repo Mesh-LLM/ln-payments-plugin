@@ -584,10 +584,14 @@ Enabling `wallet pricing MODEL` without explicit rates uses 500 input and 1500
 output msat per million tokens;
 small requests at those rates bill a few msat; any positive amount still owed after the deposit is raised to the 1 sat payment floor.
 
-The daily budget gates **new admissions** using only recorded successful
-payments settled today, including actual fees. Pending/prepared payments do not
-reduce that allowance. Already-admitted work finishes and settles at its frozen
-prices even when other work has exhausted the daily allowance. Concurrent work
+The daily budget gates **new admissions** on recorded successful payments
+settled today, including actual fees, plus the deposits still reserved for open
+admissions and not yet settled. Other pending/prepared payments do not reduce
+that allowance. Already-admitted work finishes and settles at its frozen
+prices even when other work has exhausted the daily allowance. A deposit is part of
+the admission it pays for: a ticket whose own deposit used up the allowance is
+still dispatched, also when the request arrives before the seller's `Ready` or
+after a reconnect, without paying another deposit. Concurrent work
 can overshoot: this is an eventually consistent admission limit, not a hard
 wallet ceiling. There are no per-request inference spending caps or prompt
 estimates, and wallet balance is not checked before admission. Legacy
@@ -1038,6 +1042,13 @@ settlement event can arrive after output or even after `final_accounted`,
 because the deposit payment runs concurrently with the exchange. Recovery
 emits no events.
 
+When the buyer refuses an exchange while holding a ticket whose deposit
+succeeded, that exchange reports `terms_accepted` and the two deposit events,
+because the money has moved; the exchange that later spends the ticket reports
+no deposit. A restart does not report it again. It can lose events still
+queued, and a seller that received a deposit whose request was never
+dispatched to it reports nothing.
+
 The terms digest is lowercase SHA-256 over checked JCS JSON using the existing
 host `request_body_digest` helper, applied to the object containing exactly
 `exchange_id`, `model`, `pricing`, and `deposit_msat`: the
@@ -1059,6 +1070,38 @@ doesn't identify the payer, so anything that accepts a preimage alone as proof
 of purchase accepts it from whoever holds it. A subscriber should not disclose
 it beyond the exchange's counterparty, which already has it. Payment hashes
 are linkable metadata, and fee amounts can hint at which wallet a node uses.
+
+### Unresolved payments and refusals (`pay-lightning`)
+
+A pay call that does not succeed publishes `input_settlement_unresolved` or
+`output_settlement_unresolved` (`payer_asserted`) with `segment`,
+`payment_hash`, the invoice's `amount_msat` and `outcome`: `uncertain` (submitted,
+no final answer), `failed` (the payment was closed unpaid) or `abandoned` (the
+pay call was cancelled while its payment was submitted, so its result is
+unknown). Only the final invoice the seller billed and the ledger pinned, and a
+deposit for the ticket's own admission, are reported; a payment that leaves no
+reportable payment record publishes nothing, and so does a deposit that no
+exchange was spent on. The exchange stays open. A final that later settles,
+because the seller's settlement for it arrives again while this process still
+holds the exchange, publishes `output_settlement_observed` without a second
+`output_invoice_issued`. An unresolved deposit that settles later publishes no
+`input_settlement_observed`.
+
+When a seller declines to quote the request being dispatched, the payer
+publishes one `refused` event with `reason`: `protocol_version`, `debt_blocked`
+or `admission_refused`. It carries no terms (so no `terms_digest`), invoices or
+payment data, and its `amount_msat` is 0. The request gets the same 402 as before, without the wait. A seller that says
+nothing publishes no `refused` event. A `refused` event repeated for one
+exchange by a host that sends no `attempt` has the same `event_ref` and adds
+nothing.
+
+The seller says so with a new `pay.ln.v1` message, `refused`, with `reason` and
+`model` (null when the reason applies to every model). A buyer from an earlier
+release cannot parse it, logs an error and behaves as before. The buyer names
+each quote in the channel envelope's `correlation_id`, the seller echoes it, and
+only the request that sent that quote takes the refusal. The existing messages
+do not change. Events that carry neither `outcome` nor `reason` are unchanged
+byte for byte, and consumers must skip phases they do not know.
 
 ## Provider-side evidence hooks
 

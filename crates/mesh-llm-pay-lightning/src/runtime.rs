@@ -250,9 +250,27 @@ async fn start(
     }
     engine.lifecycle.attach(context.owned());
     engine.start().await?;
+    let (seller, mut announcer) = (engine.clone(), context.owned());
+    // Beside start-up, which no unreachable buyer may hold back.
+    tokio::spawn(async move { announce_dropped(&seller, &mut announcer).await });
     observe_receipts(Arc::downgrade(&engine), Some(context.owned()));
     reconcile_buyer_loop(Arc::downgrade(&engine), Some(context.owned()));
     Ok(())
+}
+
+/// How long one buyer may take to be told its ticket is gone.
+const ANNOUNCE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Send each of [`Engine::dropped_tickets`] once, best effort: a buyer that
+/// misses it spends one request on the dead ticket.
+pub(crate) async fn announce_dropped(engine: &Engine, channel: &mut impl QuoteChannel) {
+    for (peer, message) in engine.dropped_tickets() {
+        let sent = channel.send_quote(&peer, &message, "");
+        let result = tokio::time::timeout(ANNOUNCE_DEADLINE, sent).await;
+        if let Err(error) = result.map_err(anyhow::Error::from).and_then(|sent| sent) {
+            record_error(&error.context("tell a buyer its ticket is gone"));
+        }
+    }
 }
 
 fn engine_of(slot: &EngineSlot) -> Result<Arc<Engine>> {
@@ -340,11 +358,20 @@ async fn run_with_setup(
                             Message::Ready { id } => Some(id.clone()),
                             _ => None,
                         };
+                        // A seller echoes the quote a buyer names on its replies.
+                        let quote = message.correlation_id.as_str();
                         for reply in engine
-                            .channel(&message.source_peer_id, message_body)
+                            .channel_correlated(&message.source_peer_id, message_body, quote)
                             .await?
                         {
-                            send(&mut context, &message.source_peer_id, &reply).await?;
+                            send_reply(
+                                &engine,
+                                &mut context,
+                                &message.source_peer_id,
+                                &reply,
+                                quote,
+                            )
+                            .await?;
                         }
                         if let Some(id) = ready
                             && engine.vouch_once(&message.source_peer_id, &id)?
@@ -435,13 +462,8 @@ async fn run_with_setup(
                     && let Some(peer) = event["target_peer_id"].as_str()
                 {
                     let model = event["model"].as_str().unwrap_or_default();
-                    if let Some(decision) = engine.buyer_refusal(peer, model).await {
-                        return Ok(decision);
-                    }
-                    // Rates already refused above the ceiling: answer at once,
-                    // before any quote or deposit.
-                    if let Some(decision) = engine
-                        .rate_refusal(peer, model)
+                    if let Some(decision) = route_refusal(&engine, peer, model, &event)
+                        .await
                         .map_err(|error| internal_hook_error(&event, error))?
                     {
                         return Ok(decision);
@@ -469,12 +491,52 @@ async fn run_with_setup(
     PluginRuntime::run(plugin).await
 }
 
+/// The answer to a route refused before any quote: no budget to pay with, or
+/// rates above the ceiling. A paid ticket it leaves unspent is reported.
+async fn route_refusal(
+    engine: &Engine,
+    peer: &str,
+    model: &str,
+    event: &serde_json::Value,
+) -> Result<Option<mesh_llm_plugin::openai_exchange::OpenAiExchangeDecision>> {
+    let decision = match engine.buyer_refusal(peer, model).await {
+        Some(decision) => Some(decision),
+        None => engine.rate_refusal(peer, model)?,
+    };
+    if decision.is_some() {
+        engine.report_refused_route(
+            peer,
+            model,
+            event["exchange_id"].as_str(),
+            event["attempt"].as_u64(),
+        );
+    }
+    Ok(decision)
+}
+
+/// The channel a buyer's hook asks its seller on: the plugin context, or a
+/// test's loopback.
+pub(crate) trait QuoteChannel: Send {
+    fn send_quote(
+        &mut self,
+        peer: &str,
+        message: &Message,
+        quote: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+}
+
+impl QuoteChannel for PluginContext<'_> {
+    async fn send_quote(&mut self, peer: &str, message: &Message, quote: &str) -> Result<()> {
+        send_correlated(self, peer, message, quote).await
+    }
+}
+
 /// Buyer: refresh the selected seller and wait for its authenticated Ready.
-async fn buyer_dispatch(
+pub(crate) async fn buyer_dispatch(
     engine: &Engine,
     peer: &str,
     event: &serde_json::Value,
-    context: &mut PluginContext<'_>,
+    context: &mut impl QuoteChannel,
 ) -> Result<mesh_llm_plugin::openai_exchange::OpenAiExchangeDecision> {
     let model = event["model"].as_str().context("selected model missing")?;
     // A name a seller would drop from a Hello can never be quoted: fail now, not after the wait.
@@ -484,9 +546,21 @@ async fn buyer_dispatch(
     );
     let deadline = std::time::Duration::from_secs(28);
     let until = tokio::time::Instant::now() + deadline;
+    // Names this request's quote: the seller echoes it on its replies, so a
+    // refusal reaches only the request it answers.
+    let quote = uuid::Uuid::new_v4().to_string();
     tokio::time::timeout_at(until, async {
-        for message in engine.peer_up_for(peer, Some(model)).await? {
-            if let Err(error) = send(context, peer, &message).await {
+        let messages = if engine.approval_ended(event) {
+            vec![]
+        } else {
+            engine.peer_up_for(peer, Some(model)).await?
+        };
+        for message in messages {
+            // Only a quote that leaves can be answered.
+            if matches!(message, super::Message::Quote) {
+                engine.quote_sent(peer, &quote, model, event);
+            }
+            if let Err(error) = context.send_quote(peer, &message, &quote).await {
                 engine.peer_down(peer);
                 return Err(error);
             }
@@ -497,7 +571,7 @@ async fn buyer_dispatch(
     .context("seller handshake deadline exceeded")??;
     let remaining = until.saturating_duration_since(tokio::time::Instant::now());
     engine
-        .buyer_wait_for_event(peer, model, event, remaining)
+        .buyer_wait_for_quote(peer, model, event, Some(&quote), remaining)
         .await
 }
 
@@ -637,7 +711,8 @@ fn message_lane(body: &Message) -> DispatchLane {
         Message::Hello { .. }
         | Message::Ready { .. }
         | Message::DepositFailed { .. }
-        | Message::Unpriced { .. } => DispatchLane::Inline,
+        | Message::Unpriced { .. }
+        | Message::Refused { .. } => DispatchLane::Inline,
     }
 }
 
@@ -775,11 +850,38 @@ async fn dispatch_channel_work(
     }
 }
 
+/// Send one reply to a received message. A refused deposit's request is ended
+/// only after the seller has been told, or could not be.
+async fn send_reply(
+    engine: &Engine,
+    context: &mut PluginContext<'_>,
+    peer: &str,
+    reply: &Message,
+    quote: &str,
+) -> Result<()> {
+    let sent = send_correlated(context, peer, reply, quote).await;
+    if let Message::DepositFailed { id } = reply {
+        engine.deposit_failure_sent(id);
+    }
+    sent
+}
+
 async fn send(context: &mut PluginContext<'_>, peer: &str, message: &Message) -> Result<()> {
+    send_correlated(context, peer, message, "").await
+}
+
+/// [`send`], naming the quote in the envelope's correlation ID: a seller echoes
+/// it on its replies, and one that does not know it ignores it.
+async fn send_correlated(
+    context: &mut PluginContext<'_>,
+    peer: &str,
+    message: &Message,
+    quote: &str,
+) -> Result<()> {
     let _timing = crate::diagnostics::Timing::start("channel_send", message.kind());
-    context
-        .send_json_channel(CHANNEL, peer, "payment", message)
-        .await
+    let mut envelope = mesh_llm_plugin::json_channel_message(CHANNEL, peer, "payment", message)?;
+    envelope.correlation_id = quote.to_owned();
+    context.send_channel_message(envelope).await
 }
 fn record_error(error: &anyhow::Error) {
     crate::diagnostics::record_error(error);
