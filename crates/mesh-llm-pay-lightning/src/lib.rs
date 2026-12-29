@@ -465,11 +465,12 @@ struct UnticketedSend {
     model: String,
     exchange: String,
     attempt: Option<u64>,
-    audit_attempt_id: Option<Option<String>>,
+    /// Under a receipt audit: a late ticket is never claimed for it.
+    audited: bool,
     /// The host request, so one an approver refused takes no ticket.
     request: Option<String>,
     /// Another request waited on the same route: which of them the seller
-    /// served on the ticket is not known here, so none is named.
+    /// served on the ticket is not known here, so it is claimed for none.
     ambiguous: bool,
 }
 
@@ -903,6 +904,7 @@ impl Engine {
             }
             Message::Unpriced { model } => self.receive_unpriced(peer, model),
             Message::Refused { model, reason } => {
+                self.forget_unticketed(peer, model.as_deref());
                 Ok(self.receive_refused(peer, model, reason, quote))
             }
         }
@@ -989,6 +991,7 @@ impl Engine {
 
     /// Buyer: remember that `peer` explicitly serves `model` without pricing.
     fn receive_unpriced(&self, peer: &str, model: String) -> Result<Vec<Message>> {
+        self.forget_unticketed(peer, Some(&model));
         if model.len() <= MODEL_NAME_BYTES {
             let now = std::time::Instant::now();
             let mut unpriced = self.buyer_unpriced.lock_unpoisoned();
@@ -1607,8 +1610,14 @@ impl Engine {
             && self.ready_refusal(peer, &terms.model, &id)?.is_none();
         if self.ready_seen.lock_unpoisoned().insert(&id) {
             let _handoff = self.handoff.lock_unpoisoned();
-            if may_spend && let Some((at, send)) = self.take_unticketed(peer, &terms.model) {
-                self.claim_for_unticketed(&id, at, send)?;
+            // A ledger error falls through: the ticket queues as it would have.
+            if may_spend
+                && let Some(send) = self.take_unticketed(peer, &terms.model)
+                && self
+                    .claim_for_unticketed(&id, &send)
+                    .inspect_err(crate::diagnostics::record_error)
+                    .unwrap_or(false)
+            {
                 return Ok(vec![]);
             }
             let key = (peer.to_owned(), terms.model);
@@ -2788,7 +2797,13 @@ impl Engine {
                 && !self.known.lock_unpoisoned().contains(peer);
             if unknown && self.is_free_peer_cached(peer) {
                 if !ended
-                    && !self.note_unticketed(&key, exchange, attempt, &audit_attempt_id, request)
+                    && !self.note_unticketed(
+                        &key,
+                        exchange,
+                        attempt,
+                        audit_attempt_id.is_some(),
+                        request,
+                    )
                 {
                     continue;
                 }
@@ -2809,7 +2824,13 @@ impl Engine {
                     && start.elapsed() >= self.free_peer_probe
                 {
                     self.free_peers.lock_unpoisoned().touch(peer, || ());
-                    if !self.note_unticketed(&key, exchange, attempt, &audit_attempt_id, request) {
+                    if !self.note_unticketed(
+                        &key,
+                        exchange,
+                        attempt,
+                        audit_attempt_id.is_some(),
+                        request,
+                    ) {
                         continue;
                     }
                     return Ok(OpenAiExchangeDecision::default());
@@ -2888,7 +2909,7 @@ impl Engine {
         key: &(String, String),
         exchange: Option<&str>,
         attempt: Option<u64>,
-        audit_attempt_id: &Option<Option<String>>,
+        audited: bool,
         request: Option<&str>,
     ) -> bool {
         let Some(exchange) = exchange else {
@@ -2916,69 +2937,58 @@ impl Engine {
                 model: key.1.clone(),
                 exchange: exchange.to_owned(),
                 attempt,
-                audit_attempt_id: audit_attempt_id.clone(),
+                audited,
                 request: request.map(str::to_owned),
                 ambiguous,
             });
         }
         true
     }
-    /// The oldest request on the route that is still owed a ticket. None when
-    /// the one that would take it cannot be told apart from one under a
-    /// receipt audit: paying then would skip that audit.
-    fn take_unticketed(&self, peer: &str, model: &str) -> Option<(usize, UnticketedSend)> {
+    /// The one request a late ticket on the route can only be for: alone there,
+    /// under no receipt audit and not refused by an approver. In every other
+    /// case the ticket queues for the next request, as it did before.
+    fn take_unticketed(&self, peer: &str, model: &str) -> Option<UnticketedSend> {
         let refused = self.refused_requests.lock_unpoisoned();
         let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
-        dispatch
+        let at = dispatch
             .unticketed
-            .retain(|send| send.request.as_deref().is_none_or(|r| !refused.contains(r)));
-        let on_route = |send: &UnticketedSend| send.peer == peer && send.model == model;
-        let at = dispatch.unticketed.iter().position(on_route)?;
-        if dispatch.unticketed[at].ambiguous
-            && dispatch
-                .unticketed
-                .iter()
-                .any(|send| on_route(send) && send.audit_attempt_id.is_some())
+            .iter()
+            .position(|send| send.peer == peer && send.model == model)?;
+        let send = &dispatch.unticketed[at];
+        if send.ambiguous
+            || send.audited
+            || send.request.as_deref().is_some_and(|r| refused.contains(r))
         {
             return None;
         }
-        dispatch.unticketed.remove(at).map(|send| (at, send))
+        dispatch.unticketed.remove(at)
     }
-    /// Spend a just readied ticket on the request taken for it.
-    fn claim_for_unticketed(&self, id: &str, at: usize, send: UnticketedSend) -> Result<()> {
-        let exchange = (!send.ambiguous).then_some(send.exchange.as_str());
-        let claimed = self.dispatch_ticket(
+    /// The seller refused the route or called it free: it holds no request
+    /// there for a ticket.
+    fn forget_unticketed(&self, peer: &str, model: Option<&str>) {
+        self.buyer_dispatch
+            .lock_unpoisoned()
+            .unticketed
+            .retain(|send| send.peer != peer || model.is_some_and(|m| send.model != m));
+    }
+    /// Spend a just readied ticket on the request taken for it. `false` when
+    /// that request ended meanwhile: the ticket queues for the next.
+    fn claim_for_unticketed(&self, id: &str, send: &UnticketedSend) -> Result<bool> {
+        if !self.dispatch_ticket(
             &send.peer,
             &send.model,
             id,
-            exchange,
+            Some(&send.exchange),
             send.attempt,
-            &send.audit_attempt_id,
+            &None,
             self.connected.epoch(&send.peer),
-        );
-        match claimed {
-            Ok(true) => {
-                self.release_buyer_admission(&send.peer, &send.model, id);
-                self.changed.notify_waiters();
-                Ok(())
-            }
-            // The exchange ended meanwhile: the ticket waits for the next one.
-            Ok(false) => {
-                self.service.ledger.unmark_metered_dispatched(id)?;
-                self.push_ready_ticket_front((send.peer, send.model), id.to_owned());
-                Ok(())
-            }
-            Err(error) => {
-                self.push_ready_ticket_front(
-                    (send.peer.clone(), send.model.clone()),
-                    id.to_owned(),
-                );
-                let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
-                let at = at.min(dispatch.unticketed.len());
-                dispatch.unticketed.insert(at, send);
-                Err(error)
-            }
+        )? {
+            self.service.ledger.unmark_metered_dispatched(id)?;
+            return Ok(false);
         }
+        self.release_buyer_admission(&send.peer, &send.model, id);
+        self.changed.notify_waiters();
+        Ok(true)
     }
     fn try_enter_gate_wait(&self, peer: &str, ticketless: bool) -> Option<GateWaiterGuard<'_>> {
         let mut waiters = self.gate_waiters.lock_unpoisoned();

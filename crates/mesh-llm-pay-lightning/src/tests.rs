@@ -7716,29 +7716,37 @@ async fn a_late_ticket_is_not_claimed_once_the_policy_stops_buying() {
     assert!(!f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
 }
 
-/// Mesh-LLM/ln-payments-plugin#69: with two requests waiting, the seller's
-/// choice is not known here, so the ticket is paid and names neither.
+/// Mesh-LLM/ln-payments-plugin#69: which of several waiting requests the
+/// seller spends a ticket on is not known here, and an audit must not be
+/// skipped, so in neither case is a late ticket claimed for one of them.
 #[tokio::test(start_paused = true)]
-async fn a_late_ticket_two_requests_wait_for_names_neither() {
-    let mut f = Fixture::new();
-    let mut events = f.buyer.lifecycle.capture();
-    let id = sent_before_the_answer(&mut f, &["one", "two"], false).await;
-    f.buyer
-        .channel("seller", Message::Ready { id: id.clone() })
-        .await
-        .unwrap();
-    assert!(f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
-    while let Ok(event) = events.try_recv() {
-        assert!(event.exchange_id != "one" && event.exchange_id != "two");
+async fn a_late_ticket_is_claimed_only_for_a_lone_unaudited_request() {
+    for (exchanges, audited) in [(&["one", "two"][..], false), (&["one"][..], true)] {
+        let mut f = Fixture::new();
+        let id = sent_before_the_answer(&mut f, exchanges, audited).await;
+        f.buyer
+            .channel("seller", Message::Ready { id: id.clone() })
+            .await
+            .unwrap();
+        assert!(!f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
     }
 }
 
-/// Mesh-LLM/ln-payments-plugin#69: which of two audited requests a ticket paid
-/// for is not known, so it is not dispatched and no audit is skipped.
+/// Mesh-LLM/ln-payments-plugin#69: a seller that refuses the route after the
+/// request left holds it for no ticket, so a later one is not spent on it.
 #[tokio::test(start_paused = true)]
-async fn a_late_ticket_two_audited_requests_wait_for_is_not_claimed() {
+async fn a_route_the_seller_refused_forgets_the_request_sent_without_a_ticket() {
     let mut f = Fixture::new();
-    let id = sent_before_the_answer(&mut f, &["one", "two"], true).await;
+    let id = sent_before_the_answer(&mut f, &["only"], false).await;
+    f.buyer
+        .channel(
+            "seller",
+            Message::Unpriced {
+                model: "model".into(),
+            },
+        )
+        .await
+        .unwrap();
     f.buyer
         .channel("seller", Message::Ready { id: id.clone() })
         .await
