@@ -466,6 +466,11 @@ struct UnticketedSend {
     exchange: String,
     attempt: Option<u64>,
     audit_attempt_id: Option<Option<String>>,
+    /// The host request, so one an approver refused takes no ticket.
+    request: Option<String>,
+    /// Another request waited on the same route: which of them the seller
+    /// served on the ticket is not known here, so none is named.
+    ambiguous: bool,
 }
 
 /// Bounded capacity for requests awaiting a late seller's ticket.
@@ -543,6 +548,9 @@ pub struct Engine {
     approval_refusals: std::sync::Mutex<BTreeMap<String, String>>,
     /// Buyer: host requests an approver's refusal ended.
     refused_requests: std::sync::Mutex<Recent<()>>,
+    /// Held while a readied ticket is handed to an unticketed request or queued,
+    /// and while such a request is recorded, so neither misses the other.
+    handoff: std::sync::Mutex<()>,
     /// Seller: peers whose `Hello` named a protocol version this node cannot quote.
     incompatible: std::sync::Mutex<Recent<()>>,
     /// Seller: the models each buyer named in its Hello. A buyer that named
@@ -638,6 +646,7 @@ impl Engine {
             quoted_for: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             approval_refusals: Default::default(),
             refused_requests: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            handoff: Default::default(),
             incompatible: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             wanted: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             asked: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
@@ -882,7 +891,7 @@ impl Engine {
                 }
                 Ok(self.scoped_quote(peer))
             }
-            Message::Ready { id } => self.receive_ready(peer, id),
+            Message::Ready { id } => self.receive_ready(peer, id).await,
             Message::DepositFailed { id } => {
                 self.owner(peer, &id)?;
                 ensure!(
@@ -1577,7 +1586,7 @@ impl Engine {
         }
         Ok(vec![Message::Paid { id: terms.id }])
     }
-    fn receive_ready(&self, peer: &str, id: String) -> Result<Vec<Message>> {
+    async fn receive_ready(&self, peer: &str, id: String) -> Result<Vec<Message>> {
         let terms = self
             .service
             .ledger
@@ -1593,8 +1602,13 @@ impl Engine {
         {
             return Ok(vec![]);
         }
+        // The buying policy, as `buyer_wait` checks it before claiming a ticket.
+        let may_spend = (self.buyer_enabled(peer).await || self.paid_for(peer, &id).await)
+            && self.ready_refusal(peer, &terms.model, &id)?.is_none();
         if self.ready_seen.lock_unpoisoned().insert(&id) {
-            if self.claim_for_unticketed(peer, &terms.model, &id)? {
+            let _handoff = self.handoff.lock_unpoisoned();
+            if may_spend && let Some((at, send)) = self.take_unticketed(peer, &terms.model) {
+                self.claim_for_unticketed(&id, at, send)?;
                 return Ok(vec![]);
             }
             let key = (peer.to_owned(), terms.model);
@@ -2773,7 +2787,11 @@ impl Engine {
                 && !self.buy_peers.contains(peer)
                 && !self.known.lock_unpoisoned().contains(peer);
             if unknown && self.is_free_peer_cached(peer) {
-                self.note_unticketed(peer, model, exchange, attempt, &audit_attempt_id);
+                if !ended
+                    && !self.note_unticketed(&key, exchange, attempt, &audit_attempt_id, request)
+                {
+                    continue;
+                }
                 return Ok(OpenAiExchangeDecision::default());
             }
             if ended {
@@ -2791,7 +2809,9 @@ impl Engine {
                     && start.elapsed() >= self.free_peer_probe
                 {
                     self.free_peers.lock_unpoisoned().touch(peer, || ());
-                    self.note_unticketed(peer, model, exchange, attempt, &audit_attempt_id);
+                    if !self.note_unticketed(&key, exchange, attempt, &audit_attempt_id, request) {
+                        continue;
+                    }
                     return Ok(OpenAiExchangeDecision::default());
                 }
                 if tokio::time::Instant::now() >= until {
@@ -2861,65 +2881,104 @@ impl Engine {
 
         Ok(true)
     }
-    /// Remember a request sent with no ticket (see `unticketed`).
+    /// Remember a request sent with no ticket (see `unticketed`). `false` when
+    /// a ticket for its route is already queued: the caller claims that one.
     fn note_unticketed(
         &self,
-        peer: &str,
-        model: &str,
+        key: &(String, String),
         exchange: Option<&str>,
         attempt: Option<u64>,
         audit_attempt_id: &Option<Option<String>>,
-    ) {
+        request: Option<&str>,
+    ) -> bool {
         let Some(exchange) = exchange else {
-            return;
+            return true;
         };
+        let _handoff = self.handoff.lock_unpoisoned();
+        if self.ready_ids.lock_unpoisoned().contains_key(key) {
+            return false;
+        }
         let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
         if dispatch.finished.contains(exchange) {
-            return;
+            return true;
         }
-        if dispatch.unticketed.len() >= UNTICKETED_CAP {
-            dispatch.unticketed.pop_front();
+        let mut ambiguous = false;
+        for send in &mut dispatch.unticketed {
+            if send.peer == key.0 && send.model == key.1 {
+                send.ambiguous = true;
+                ambiguous = true;
+            }
         }
-        dispatch.unticketed.push_back(UnticketedSend {
-            peer: peer.to_owned(),
-            model: model.to_owned(),
-            exchange: exchange.to_owned(),
-            attempt,
-            audit_attempt_id: audit_attempt_id.clone(),
-        });
+        // Full: this one goes unrecorded, and its route's others stay ambiguous.
+        if dispatch.unticketed.len() < UNTICKETED_CAP {
+            dispatch.unticketed.push_back(UnticketedSend {
+                peer: key.0.clone(),
+                model: key.1.clone(),
+                exchange: exchange.to_owned(),
+                attempt,
+                audit_attempt_id: audit_attempt_id.clone(),
+                request: request.map(str::to_owned),
+                ambiguous,
+            });
+        }
+        true
     }
-    /// Give a just readied ticket to the oldest request sent without one on its
-    /// route. `false` when there is none, so the ticket waits for the next.
-    fn claim_for_unticketed(&self, peer: &str, model: &str, id: &str) -> Result<bool> {
-        if self.ready_refusal(peer, model, id)?.is_some() {
-            return Ok(false);
-        }
-        let send = {
-            let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
-            let at = dispatch
+    /// The oldest request on the route that is still owed a ticket. None when
+    /// the one that would take it cannot be told apart from one under a
+    /// receipt audit: paying then would skip that audit.
+    fn take_unticketed(&self, peer: &str, model: &str) -> Option<(usize, UnticketedSend)> {
+        let refused = self.refused_requests.lock_unpoisoned();
+        let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
+        dispatch
+            .unticketed
+            .retain(|send| send.request.as_deref().is_none_or(|r| !refused.contains(r)));
+        let on_route = |send: &UnticketedSend| send.peer == peer && send.model == model;
+        let at = dispatch.unticketed.iter().position(on_route)?;
+        if dispatch.unticketed[at].ambiguous
+            && dispatch
                 .unticketed
                 .iter()
-                .position(|send| send.peer == peer && send.model == model);
-            at.and_then(|at| dispatch.unticketed.remove(at))
-        };
-        let Some(send) = send else {
-            return Ok(false);
-        };
-        if !self.dispatch_ticket(
-            peer,
-            model,
+                .any(|send| on_route(send) && send.audit_attempt_id.is_some())
+        {
+            return None;
+        }
+        dispatch.unticketed.remove(at).map(|send| (at, send))
+    }
+    /// Spend a just readied ticket on the request taken for it.
+    fn claim_for_unticketed(&self, id: &str, at: usize, send: UnticketedSend) -> Result<()> {
+        let exchange = (!send.ambiguous).then_some(send.exchange.as_str());
+        let claimed = self.dispatch_ticket(
+            &send.peer,
+            &send.model,
             id,
-            Some(&send.exchange),
+            exchange,
             send.attempt,
             &send.audit_attempt_id,
-            self.connected.epoch(peer),
-        )? {
-            self.service.ledger.unmark_metered_dispatched(id)?;
-            return Ok(false);
+            self.connected.epoch(&send.peer),
+        );
+        match claimed {
+            Ok(true) => {
+                self.release_buyer_admission(&send.peer, &send.model, id);
+                self.changed.notify_waiters();
+                Ok(())
+            }
+            // The exchange ended meanwhile: the ticket waits for the next one.
+            Ok(false) => {
+                self.service.ledger.unmark_metered_dispatched(id)?;
+                self.push_ready_ticket_front((send.peer, send.model), id.to_owned());
+                Ok(())
+            }
+            Err(error) => {
+                self.push_ready_ticket_front(
+                    (send.peer.clone(), send.model.clone()),
+                    id.to_owned(),
+                );
+                let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
+                let at = at.min(dispatch.unticketed.len());
+                dispatch.unticketed.insert(at, send);
+                Err(error)
+            }
         }
-        self.release_buyer_admission(peer, model, id);
-        self.changed.notify_waiters();
-        Ok(true)
     }
     fn try_enter_gate_wait(&self, peer: &str, ticketless: bool) -> Option<GateWaiterGuard<'_>> {
         let mut waiters = self.gate_waiters.lock_unpoisoned();

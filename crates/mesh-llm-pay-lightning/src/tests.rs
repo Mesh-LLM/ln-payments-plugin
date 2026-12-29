@@ -7667,3 +7667,81 @@ async fn a_ticket_readied_after_the_unticketed_request_ended_waits_for_the_next(
     assert_eq!(next.decision, Decision::Abstain);
     assert!(f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
 }
+
+/// Sends each of `exchanges` to a seller outside `buy_peers` before it answers,
+/// then pays its deposit and returns the ticket. `audit` marks them audited.
+async fn sent_before_the_answer(f: &mut Fixture, exchanges: &[&str], audit: bool) -> String {
+    f.buyer.buy_peers.clear();
+    f.buyer
+        .set_free_peer_probe(std::time::Duration::from_millis(50));
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    for exchange in exchanges {
+        let mut event = json!({"exchange_id": exchange});
+        if audit {
+            event["receipt_audit"] = json!("pending");
+            event["receipt_audit_attempt_id"] = json!(format!("audit-{exchange}"));
+        }
+        let decision = f
+            .buyer
+            .buyer_wait_for_event(
+                "seller",
+                "model",
+                &event,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(decision.decision, Decision::Abstain);
+    }
+    f.prepare().await
+}
+
+/// Mesh-LLM/ln-payments-plugin#69: the late claim keeps the buying policy.
+#[tokio::test(start_paused = true)]
+async fn a_late_ticket_is_not_claimed_once_the_policy_stops_buying() {
+    let mut f = Fixture::new();
+    let id = sent_before_the_answer(&mut f, &["only"], false).await;
+    f.buyer
+        .service
+        .ledger
+        .set_policy(&Policy {
+            mode: ApprovalMode::FreeOnly,
+            ..Default::default()
+        })
+        .unwrap();
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    assert!(!f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
+}
+
+/// Mesh-LLM/ln-payments-plugin#69: with two requests waiting, the seller's
+/// choice is not known here, so the ticket is paid and names neither.
+#[tokio::test(start_paused = true)]
+async fn a_late_ticket_two_requests_wait_for_names_neither() {
+    let mut f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    let id = sent_before_the_answer(&mut f, &["one", "two"], false).await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    assert!(f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
+    while let Ok(event) = events.try_recv() {
+        assert!(event.exchange_id != "one" && event.exchange_id != "two");
+    }
+}
+
+/// Mesh-LLM/ln-payments-plugin#69: which of two audited requests a ticket paid
+/// for is not known, so it is not dispatched and no audit is skipped.
+#[tokio::test(start_paused = true)]
+async fn a_late_ticket_two_audited_requests_wait_for_is_not_claimed() {
+    let mut f = Fixture::new();
+    let id = sent_before_the_answer(&mut f, &["one", "two"], true).await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    assert!(!f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
+}
