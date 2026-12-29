@@ -136,6 +136,12 @@ pub struct Event {
     /// On `refused` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<Refusal>,
+    /// On `unmatched_payment` only: the paid ticket no request is known for,
+    /// and when the wallet says it settled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticket_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_at_ms: Option<u64>,
 }
 
 /// Like a derived `Debug`, but `preimage` prints as `<redacted>`: it is bearer
@@ -168,6 +174,8 @@ impl std::fmt::Debug for Event {
             attempt,
             outcome,
             reason,
+            ticket_id,
+            settled_at_ms,
         } = self;
         f.debug_struct("Event")
             .field("exchange_id", exchange_id)
@@ -194,6 +202,8 @@ impl std::fmt::Debug for Event {
             .field("target_peer_id", target_peer_id)
             .field("attempt", attempt)
             .field("outcome", outcome)
+            .field("ticket_id", ticket_id)
+            .field("settled_at_ms", settled_at_ms)
             .field("reason", reason)
             .finish()
     }
@@ -436,6 +446,8 @@ impl Exchange {
             attempt: self.attempt,
             outcome: extra.outcome,
             reason: None,
+            ticket_id: None,
+            settled_at_ms: None,
         };
         event.event_ref = digest(&serde_json::to_value(&event).ok()?)?;
         Some(event)
@@ -487,6 +499,8 @@ fn refused(
         target_peer_id,
         attempt,
         outcome: None,
+        ticket_id: None,
+        settled_at_ms: None,
         reason: Some(reason),
     };
     event.event_ref = digest(&serde_json::to_value(&event).ok()?)?;
@@ -1240,6 +1254,49 @@ impl Lifecycle {
     }
 
     /// Payer: the exchange admission `id` was dispatched to, while it is live.
+    /// Payer: the wallet's record of a deposit paid for a ticket that no
+    /// request is known to have spent. It carries no exchange id, and no
+    /// preimage.
+    pub fn payer_unmatched(&self, ticket_id: &str, peer: &str, payment: &Transaction) {
+        let mut event = Event {
+            exchange_id: String::new(),
+            event_ref: String::new(),
+            terms_digest: String::new(),
+            role: Role::Payer,
+            phase: "unmatched_payment",
+            source: "wallet_reported",
+            settlement: Some("terminal"),
+            segment: None,
+            payment_hash: payment.payment_hash.clone(),
+            amount_msat: payment.amount_msat,
+            tokens: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            cached_tokens: None,
+            credited_msat: None,
+            fee_msat: Some(payment.fee_msat),
+            preimage: None,
+            model: None,
+            input_msat_per_million: None,
+            output_msat_per_million: None,
+            cache_discount_percent: None,
+            target_peer_id: Some(peer.to_owned()),
+            attempt: None,
+            outcome: None,
+            reason: None,
+            ticket_id: Some(ticket_id.to_owned()),
+            settled_at_ms: payment.settled_at_ms,
+        };
+        let Some(event_ref) = serde_json::to_value(&event)
+            .ok()
+            .and_then(|value| digest(&value))
+        else {
+            return;
+        };
+        event.event_ref = event_ref;
+        self.emit([Some(event)]);
+    }
+
     pub fn payer_exchange_id(&self, id: &str) -> Option<String> {
         match lock_unpoisoned(&self.payer).active.get(id)? {
             PayerState::Admitted(_) => None,

@@ -1299,6 +1299,10 @@ impl Engine {
         if !self.service.ledger.is_metered_dispatched(&id)? {
             // Names what was paid, so the case can be found later.
             let paid = self.service.ledger.request_spent_msat(&id).unwrap_or(0);
+            self.report_unmatched(&id, peer)
+                .await
+                .inspect_err(crate::diagnostics::record_error)
+                .ok();
             bail!("settlement for undispatched admission {id} from {peer}: {paid} msat paid");
         }
         match self.service.ledger.metered_audit_gate(&id)? {
@@ -1367,6 +1371,23 @@ impl Engine {
             .await?
             .into_iter()
             .collect())
+    }
+    /// Tell the lifecycle observers of a deposit this node's wallet paid for a
+    /// ticket it never dispatched, once per ticket.
+    async fn report_unmatched(&self, id: &str, peer: &str) -> Result<()> {
+        let ledger = &self.service.ledger;
+        let Some(hash) = ledger.paid_deposit_hash(id)? else {
+            return Ok(());
+        };
+        let Some(payment) = self.service.wallet().await?.lookup(&hash).await? else {
+            return Ok(());
+        };
+        if payment.status == mesh_llm_wallet::provider::PaymentStatus::Succeeded
+            && ledger.first_unmatched_report(id)?
+        {
+            self.lifecycle.payer_unmatched(id, peer, &payment);
+        }
+        Ok(())
     }
     /// Reserve the one unconsumed admission slot for `(peer, model)`. Replays
     /// of the same admission `id` are allowed; a different `id` is rejected

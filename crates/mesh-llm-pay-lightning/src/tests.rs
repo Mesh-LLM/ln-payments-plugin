@@ -7821,9 +7821,27 @@ async fn a_refused_bill_names_the_ticket_the_seller_and_what_was_paid() {
     };
     let paid = f.buyer.service.ledger.requests().unwrap()[0].spent_msat;
     assert!(paid > 0);
+    let Message::Settlement { bill: again, .. } = &bill else {
+        unreachable!()
+    };
+    let again = Message::Settlement {
+        id: id.clone(),
+        bill: again.clone(),
+    };
+    let mut events = f.buyer.lifecycle.capture();
     let refused = f.buyer.channel("seller", bill).await.unwrap_err();
     assert_eq!(
         refused.to_string(),
         format!("settlement for undispatched admission {id} from seller: {paid} msat paid")
     );
+    let event = events.try_recv().expect("the paid ticket is reported");
+    assert_eq!(event.phase, "unmatched_payment");
+    assert_eq!(event.ticket_id.as_deref(), Some(id.as_str()));
+    assert_eq!(event.target_peer_id.as_deref(), Some("seller"));
+    assert_eq!(event.amount_msat, 1000);
+    assert!(event.exchange_id.is_empty() && event.preimage.is_none());
+    assert!(event.payment_hash.is_some());
+    // The seller sends the bill again on every reconnect.
+    f.buyer.channel("seller", again).await.unwrap_err();
+    assert!(events.try_recv().is_err());
 }

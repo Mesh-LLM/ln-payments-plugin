@@ -263,6 +263,28 @@ impl Ledger {
         Ok(inserted == 1)
     }
 
+    /// The payment hash of request `id`'s deposit, if this node paid it.
+    pub fn paid_deposit_hash(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT hash FROM charges WHERE request_id=? AND segment=0 AND state='succeeded'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// True only for the first call for `id`: its payment with no request is
+    /// reported once.
+    pub fn first_unmatched_report(&self, id: &str) -> Result<bool> {
+        let inserted = self.lock()?.execute(
+            "INSERT OR IGNORE INTO settings(key,value) VALUES (?1,'')",
+            [format!("metered-unmatched-reported/{id}")],
+        )?;
+        Ok(inserted == 1)
+    }
+
     /// Atomically retain the first validated buyer outcome, including zero-charge outcomes.
     pub(crate) fn pin_buyer_settlement(
         &self,
