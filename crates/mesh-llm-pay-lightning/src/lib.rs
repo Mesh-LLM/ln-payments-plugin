@@ -1298,13 +1298,7 @@ impl Engine {
         ensure!(terms.peer == peer, "settlement from wrong seller");
         if !self.service.ledger.is_metered_dispatched(&id)? {
             // Names what was paid, so the case can be found later.
-            let paid = self
-                .service
-                .ledger
-                .requests()?
-                .into_iter()
-                .find(|request| request.terms.id == id)
-                .map_or(0, |request| request.spent_msat);
+            let paid = self.service.ledger.request_spent_msat(&id).unwrap_or(0);
             bail!("settlement for undispatched admission {id} from {peer}: {paid} msat paid");
         }
         match self.service.ledger.metered_audit_gate(&id)? {

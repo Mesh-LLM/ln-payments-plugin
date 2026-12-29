@@ -876,6 +876,15 @@ impl Ledger {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
+    /// What request `id` has paid so far, or nothing for an unknown one.
+    pub fn request_spent_msat(&self, id: &str) -> Result<u64> {
+        let spent: Option<i64> = self
+            .lock()?
+            .query_row("SELECT spent FROM requests WHERE id=?", [id], |r| r.get(0))
+            .optional()?;
+        Ok(u64::try_from(spent.unwrap_or(0))?)
+    }
+
     pub fn request_state(&self, id: &str) -> Result<Option<String>> {
         Ok(self
             .lock()?
