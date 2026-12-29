@@ -14,11 +14,12 @@ use mesh_llm_plugin_manager::{PluginInstallOptions, PluginTarget, install_plugin
 
 fn options(root: &Path, catalog_url: String) -> PluginInstallOptions {
     PluginInstallOptions {
-        bundled_plugins_dir: None,
         store_root: root.join("store"),
         install_root: root.join("installed"),
         catalog_url,
         target: PluginTarget::current().unwrap(),
+        // The MeshLLM release of the pinned SDK revision.
+        host_version: "0.81.0".into(),
     }
 }
 
