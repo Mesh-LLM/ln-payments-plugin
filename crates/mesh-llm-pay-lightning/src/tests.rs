@@ -7843,5 +7843,53 @@ async fn a_refused_bill_names_the_ticket_the_seller_and_what_was_paid() {
     assert!(event.payment_hash.is_some());
     // The seller sends the bill again on every reconnect.
     f.buyer.channel("seller", again).await.unwrap_err();
+    let repeat = events
+        .try_recv()
+        .expect("sent again, in case the first was lost");
+    assert_eq!(repeat.event_ref, event.event_ref);
+}
+
+/// Mesh-LLM/ln-payments-plugin#71: a ticket this node paid nothing for is not
+/// reported as money paid.
+#[tokio::test]
+async fn an_unpaid_ticket_is_not_reported_as_paid() {
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    let hash = f
+        .buyer
+        .service
+        .ledger
+        .paid_deposit_hash(&id)
+        .unwrap()
+        .unwrap();
+    let mut record = f
+        .buyer
+        .service
+        .wallet()
+        .await
+        .unwrap()
+        .lookup(&hash)
+        .await
+        .unwrap()
+        .unwrap();
+    record.inbound = true;
+    f.network.raw.lock().unwrap().insert(hash, record);
+    let mut events = f.buyer.lifecycle.capture();
+    let bill = Message::Settlement {
+        id,
+        bill: mesh_llm_payments_types::contract::FinalBill {
+            usage: mesh_llm_payments_types::metering::MeteredUsage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                cached_tokens: 0,
+            },
+            bill_msat: 2,
+            deposit_msat: 1000,
+            remaining_msat: 0,
+            settled: true,
+            invoice: None,
+        },
+    };
+    f.buyer.channel("seller", bill).await.unwrap_err();
     assert!(events.try_recv().is_err());
 }

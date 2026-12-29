@@ -1373,17 +1373,19 @@ impl Engine {
             .collect())
     }
     /// Tell the lifecycle observers of a deposit this node's wallet paid for a
-    /// ticket it never dispatched, once per ticket.
+    /// ticket it never dispatched. Sent each time the seller's bill is
+    /// refused, so one lost on the way is sent again; the event, and so its
+    /// `event_ref`, is the same every time for observers to keep it once.
     async fn report_unmatched(&self, id: &str, peer: &str) -> Result<()> {
-        let ledger = &self.service.ledger;
-        let Some(hash) = ledger.paid_deposit_hash(id)? else {
+        let Some(hash) = self.service.ledger.paid_deposit_hash(id)? else {
             return Ok(());
         };
         let Some(payment) = self.service.wallet().await?.lookup(&hash).await? else {
             return Ok(());
         };
         if payment.status == mesh_llm_wallet::provider::PaymentStatus::Succeeded
-            && ledger.first_unmatched_report(id)?
+            && !payment.inbound
+            && payment.payment_hash.as_deref() == Some(hash.as_str())
         {
             self.lifecycle.payer_unmatched(id, peer, &payment);
         }
