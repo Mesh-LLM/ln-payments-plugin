@@ -454,7 +454,22 @@ struct BuyerDispatchState {
     audit_by_ticket: Recent<AuditGateEntry>,
     /// Buyer `exchange_id` -> audit-gated admission IDs claimed for that exchange.
     audit_by_exchange: Recent<Vec<String>>,
+    /// Requests sent with no ticket because the seller had not answered within
+    /// the free-peer probe, oldest first. A paid seller holds such a request
+    /// for its ticket, so the next `Ready` for the route belongs to it.
+    unticketed: VecDeque<UnticketedSend>,
 }
+
+struct UnticketedSend {
+    peer: String,
+    model: String,
+    exchange: String,
+    attempt: Option<u64>,
+    audit_attempt_id: Option<Option<String>>,
+}
+
+/// Bounded capacity for requests awaiting a late seller's ticket.
+const UNTICKETED_CAP: usize = 256;
 
 impl BuyerDispatchState {
     fn new(cap: usize) -> Self {
@@ -463,6 +478,7 @@ impl BuyerDispatchState {
             dispatched: Recent::new(cap),
             audit_by_ticket: Recent::new(AUDIT_GATE_CAP),
             audit_by_exchange: Recent::new(AUDIT_GATE_CAP),
+            unticketed: VecDeque::new(),
         }
     }
 }
@@ -1578,6 +1594,9 @@ impl Engine {
             return Ok(vec![]);
         }
         if self.ready_seen.lock_unpoisoned().insert(&id) {
+            if self.claim_for_unticketed(peer, &terms.model, &id)? {
+                return Ok(vec![]);
+            }
             let key = (peer.to_owned(), terms.model);
             let mut ready_ids = self.ready_ids.lock_unpoisoned();
             let queue = ready_ids.entry(key.clone()).or_default();
@@ -2719,61 +2738,26 @@ impl Engine {
                     self.return_ready_ticket(key, id, epoch);
                     return refusal.map(|refusal| refusal.unwrap_or_else(payment_required));
                 }
-                // Persist the dispatch marker (and any receipt-audit pending
-                // gate) atomically outside the in-memory lock so disk fsync
-                // never stalls concurrent waits or terminal hooks.
-                if let Err(error) = self
-                    .service
-                    .ledger
-                    .mark_metered_dispatched_with_audit(&id, audit_attempt_id.is_some())
-                {
-                    self.return_ready_ticket(key, id, epoch);
-                    return Err(error);
-                }
-                let already_finished = {
-                    let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
-                    if let Some(exchange) = exchange
-                        && dispatch.finished.contains(exchange)
-                    {
-                        true
-                    } else {
-                        if let Some(exchange) = exchange {
-                            dispatch.dispatched.touch(exchange, Vec::new).push(
-                                DispatchedBuyerTicket {
-                                    exchange: exchange.to_owned(),
-                                    epoch,
-                                    attempt,
-                                    peer: peer.to_owned(),
-                                    model: model.to_owned(),
-                                    id: id.clone(),
-                                },
-                            );
-                            if let Some(attempt_id) = &audit_attempt_id {
-                                dispatch.audit_by_ticket.set(
-                                    &id,
-                                    AuditGateEntry::Pending(Box::new(PendingAuditGate {
-                                        peer: peer.to_owned(),
-                                        attempt_id: attempt_id.clone(),
-                                        deferred_bill: None,
-                                        created_at: tokio::time::Instant::now(),
-                                    })),
-                                );
-                                dispatch
-                                    .audit_by_exchange
-                                    .touch(exchange, Vec::new)
-                                    .push(id.clone());
-                            }
-                            self.lifecycle
-                                .payer_dispatched(&id, exchange, Some(peer), attempt);
+                match self.dispatch_ticket(
+                    peer,
+                    model,
+                    &id,
+                    exchange,
+                    attempt,
+                    &audit_attempt_id,
+                    epoch,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if self.service.ledger.unmark_metered_dispatched(&id)? {
+                            self.return_ready_ticket(key, id, epoch);
                         }
-                        false
+                        return Ok(payment_required());
                     }
-                };
-                if already_finished {
-                    if self.service.ledger.unmark_metered_dispatched(&id)? {
+                    Err(error) => {
                         self.return_ready_ticket(key, id, epoch);
+                        return Err(error);
                     }
-                    return Ok(payment_required());
                 }
                 self.release_buyer_admission(peer, model, &id);
                 // Others waiting for this ticket have nothing left to wait for.
@@ -2789,6 +2773,7 @@ impl Engine {
                 && !self.buy_peers.contains(peer)
                 && !self.known.lock_unpoisoned().contains(peer);
             if unknown && self.is_free_peer_cached(peer) {
+                self.note_unticketed(peer, model, exchange, attempt, &audit_attempt_id);
                 return Ok(OpenAiExchangeDecision::default());
             }
             if ended {
@@ -2806,6 +2791,7 @@ impl Engine {
                     && start.elapsed() >= self.free_peer_probe
                 {
                     self.free_peers.lock_unpoisoned().touch(peer, || ());
+                    self.note_unticketed(peer, model, exchange, attempt, &audit_attempt_id);
                     return Ok(OpenAiExchangeDecision::default());
                 }
                 if tokio::time::Instant::now() >= until {
@@ -2813,6 +2799,127 @@ impl Engine {
                 }
             }
         }
+    }
+    /// Mark ticket `id` spent on `exchange` and tell the lifecycle observers.
+    /// `false` when `exchange` had already finished: the caller unmarks it.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_ticket(
+        &self,
+        peer: &str,
+        model: &str,
+        id: &str,
+        exchange: Option<&str>,
+        attempt: Option<u64>,
+        audit_attempt_id: &Option<Option<String>>,
+        epoch: u64,
+    ) -> Result<bool> {
+        // Persist the dispatch marker (and any receipt-audit pending
+        // gate) atomically outside the in-memory lock so disk fsync
+        // never stalls concurrent waits or terminal hooks.
+        self.service
+            .ledger
+            .mark_metered_dispatched_with_audit(id, audit_attempt_id.is_some())?;
+        {
+            let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
+            if let Some(exchange) = exchange
+                && dispatch.finished.contains(exchange)
+            {
+                return Ok(false);
+            } else {
+                if let Some(exchange) = exchange {
+                    dispatch
+                        .dispatched
+                        .touch(exchange, Vec::new)
+                        .push(DispatchedBuyerTicket {
+                            exchange: exchange.to_owned(),
+                            epoch,
+                            attempt,
+                            peer: peer.to_owned(),
+                            model: model.to_owned(),
+                            id: id.to_owned(),
+                        });
+                    if let Some(attempt_id) = audit_attempt_id {
+                        dispatch.audit_by_ticket.set(
+                            id,
+                            AuditGateEntry::Pending(Box::new(PendingAuditGate {
+                                peer: peer.to_owned(),
+                                attempt_id: attempt_id.clone(),
+                                deferred_bill: None,
+                                created_at: tokio::time::Instant::now(),
+                            })),
+                        );
+                        dispatch
+                            .audit_by_exchange
+                            .touch(exchange, Vec::new)
+                            .push(id.to_owned());
+                    }
+                    self.lifecycle
+                        .payer_dispatched(id, exchange, Some(peer), attempt);
+                }
+            }
+        }
+
+        Ok(true)
+    }
+    /// Remember a request sent with no ticket (see `unticketed`).
+    fn note_unticketed(
+        &self,
+        peer: &str,
+        model: &str,
+        exchange: Option<&str>,
+        attempt: Option<u64>,
+        audit_attempt_id: &Option<Option<String>>,
+    ) {
+        let Some(exchange) = exchange else {
+            return;
+        };
+        let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
+        if dispatch.finished.contains(exchange) {
+            return;
+        }
+        if dispatch.unticketed.len() >= UNTICKETED_CAP {
+            dispatch.unticketed.pop_front();
+        }
+        dispatch.unticketed.push_back(UnticketedSend {
+            peer: peer.to_owned(),
+            model: model.to_owned(),
+            exchange: exchange.to_owned(),
+            attempt,
+            audit_attempt_id: audit_attempt_id.clone(),
+        });
+    }
+    /// Give a just readied ticket to the oldest request sent without one on its
+    /// route. `false` when there is none, so the ticket waits for the next.
+    fn claim_for_unticketed(&self, peer: &str, model: &str, id: &str) -> Result<bool> {
+        if self.ready_refusal(peer, model, id)?.is_some() {
+            return Ok(false);
+        }
+        let send = {
+            let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
+            let at = dispatch
+                .unticketed
+                .iter()
+                .position(|send| send.peer == peer && send.model == model);
+            at.and_then(|at| dispatch.unticketed.remove(at))
+        };
+        let Some(send) = send else {
+            return Ok(false);
+        };
+        if !self.dispatch_ticket(
+            peer,
+            model,
+            id,
+            Some(&send.exchange),
+            send.attempt,
+            &send.audit_attempt_id,
+            self.connected.epoch(peer),
+        )? {
+            self.service.ledger.unmark_metered_dispatched(id)?;
+            return Ok(false);
+        }
+        self.release_buyer_admission(peer, model, id);
+        self.changed.notify_waiters();
+        Ok(true)
     }
     fn try_enter_gate_wait(&self, peer: &str, ticketless: bool) -> Option<GateWaiterGuard<'_>> {
         let mut waiters = self.gate_waiters.lock_unpoisoned();
@@ -3024,6 +3131,7 @@ impl Engine {
             let mut gated_ids = Vec::new();
             for ex in &exchanges {
                 dispatch.finished.insert(ex);
+                dispatch.unticketed.retain(|send| send.exchange != *ex);
                 if let Some(tickets) = dispatch.dispatched.remove(ex) {
                     claimed.extend(tickets);
                 }

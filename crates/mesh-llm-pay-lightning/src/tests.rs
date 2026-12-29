@@ -7566,3 +7566,104 @@ async fn an_abandonment_keeps_a_pending_deposit() {
     let charge = f.buyer.service.ledger.request_charge_state(&id, 0, &hash);
     assert_eq!(charge.unwrap().as_deref(), Some("pending"));
 }
+
+/// Mesh-LLM/ln-payments-plugin#69: a buyer that has heard nothing from a seller
+/// outside `buy_peers` probes it for a short while and then sends the request as
+/// to a free peer. A paid seller whose answer arrives after that still holds the
+/// request for the ticket, so the buyer must take that ticket for the exchange
+/// it already sent, or the served request is paid and never recorded.
+#[tokio::test(start_paused = true)]
+async fn a_request_sent_before_the_sellers_answer_is_still_recorded_and_settled() {
+    let mut f = Fixture::new();
+    f.buyer.buy_peers.clear();
+    f.buyer
+        .set_free_peer_probe(std::time::Duration::from_millis(50));
+    let mut buyer_events = f.buyer.lifecycle.capture();
+
+    let opening = f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    // The seller's answer is slower than the probe.
+    let decision = f
+        .buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            Some("buyer-exchange"),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decision.decision, Decision::Abstain);
+
+    let mut to_buyer = Vec::new();
+    for message in opening {
+        to_buyer.extend(f.seller.channel("buyer", message).await.unwrap());
+    }
+    while !to_buyer.is_empty() {
+        let mut to_seller = Vec::new();
+        for message in to_buyer.drain(..) {
+            to_seller.extend(f.buyer.channel("seller", message).await.unwrap());
+        }
+        for message in to_seller {
+            to_buyer.extend(f.seller.channel("buyer", message).await.unwrap());
+        }
+    }
+    assert_eq!(
+        f.seller
+            .gate(&gate("seller-exchange", "buyer"))
+            .unwrap()
+            .decision,
+        Decision::Allow
+    );
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "seller-exchange",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let paid = f
+        .buyer
+        .channel("seller", settlement)
+        .await
+        .expect("the buyer settles the request it sent");
+    assert!(matches!(paid[0], Message::Paid { .. }));
+    let events: Vec<_> = std::iter::from_fn(|| buyer_events.try_recv().ok()).collect();
+    assert!(events.iter().any(|e| e.phase == "final_accounted"));
+    assert!(events.iter().all(|e| e.exchange_id == "buyer-exchange"));
+}
+
+/// Mesh-LLM/ln-payments-plugin#69: a request that finished without a ticket (a
+/// free seller, or one that failed) takes none that readies later.
+#[tokio::test(start_paused = true)]
+async fn a_ticket_readied_after_the_unticketed_request_ended_waits_for_the_next() {
+    let mut f = Fixture::new();
+    f.buyer.buy_peers.clear();
+    f.buyer
+        .set_free_peer_probe(std::time::Duration::from_millis(50));
+    let wait = std::time::Duration::from_secs(10);
+    // Quoting is what lets a seller outside `buy_peers` be paid.
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let first = f
+        .buyer
+        .buyer_wait("seller", "model", Some("first"), wait)
+        .await
+        .unwrap();
+    assert_eq!(first.decision, Decision::Abstain);
+    f.buyer.terminal(&json!({"phase":"exchange_finished","exchange_id":"first","execution_outcome":"success","status":200})).await.unwrap();
+
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    assert!(!f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
+    let next = f
+        .buyer
+        .buyer_wait("seller", "model", Some("next"), wait)
+        .await
+        .unwrap();
+    assert_eq!(next.decision, Decision::Abstain);
+    assert!(f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
+}
