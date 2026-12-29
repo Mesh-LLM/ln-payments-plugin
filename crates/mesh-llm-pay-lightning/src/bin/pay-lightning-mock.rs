@@ -135,7 +135,8 @@ fn hex_hash(hash: &[u8; 32]) -> String {
 }
 #[tokio::main]
 async fn main() -> Result<()> {
-    if std::env::args().any(|arg| arg == "--manifest") {
+    // The host asks with the second name before it accepts settings.
+    if std::env::args().any(|arg| arg == "--manifest" || arg == "--print-package-manifest") {
         writeln!(
             mesh_llm_events::machine_out(),
             "{}",
