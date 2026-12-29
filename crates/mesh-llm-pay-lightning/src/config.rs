@@ -26,6 +26,10 @@ pub struct Config {
     pub error_log: Option<PathBuf>,
     #[serde(default)]
     pub timing_log: Option<PathBuf>,
+    /// Bitcoin bonds: what other providers need, and this node's own.
+    /// Left out of the file until set, so its defaults come from the code.
+    #[serde(default, skip_serializing_if = "crate::bond::Config::is_default")]
+    pub bond: crate::bond::Config,
 }
 impl Config {
     /// Read a JSON file at an explicitly supplied path. No legacy environment
@@ -52,6 +56,7 @@ impl Config {
             policy: Policy::default(),
             error_log: None,
             timing_log: None,
+            bond: crate::bond::Config::default(),
         }
     }
 
@@ -102,6 +107,7 @@ impl Config {
         // Deserialize via the validated pricing parser as well: serde alone does
         // not enforce the domain's discount/rate bounds.
         self.policy.validate()?;
+        self.bond.validate()?;
         crate::parse_prices(&serde_json::to_string(&self.prices)?)?;
         crate::parse_prices(&serde_json::to_string(&self.buy_prices)?)?;
         Ok(())
@@ -122,6 +128,9 @@ mod tests {
         assert!(created.prices.is_empty() && created.buy_prices.is_empty());
         assert_eq!(created.cap_msat, 0);
         assert!(path.is_file(), "config file is written");
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(written.get("bond").is_none(), "bond defaults stay in code");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -21,6 +21,40 @@ fn configure(root: &Path) -> std::path::PathBuf {
     config
 }
 
+/// Answers `envelope` if it is one of the bonds' requests to the host, and
+/// says whether it was; `published` takes the evidence they publish.
+async fn answer_bonds(
+    stream: &mut LocalStream,
+    envelope: &proto::Envelope,
+    published: &mut Option<serde_json::Value>,
+) -> bool {
+    let Some(proto::envelope::Payload::RpcRequest(rpc)) = &envelope.payload else {
+        return false;
+    };
+    let result = match rpc.method.as_str() {
+        "ReadIdentityBundle" => serde_json::json!({"node_endpoint_id": "ab".repeat(32)}),
+        "PublishPeerEvidence" => {
+            *published = Some(serde_json::from_str(&rpc.params_json).unwrap());
+            serde_json::json!({})
+        }
+        _ => return false,
+    };
+    write_envelope(
+        stream,
+        &proto::Envelope {
+            protocol_version: PROTOCOL_VERSION,
+            plugin_id: "pay-lightning".into(),
+            request_id: envelope.request_id,
+            payload: Some(proto::envelope::Payload::RpcResponse(proto::RpcResponse {
+                result_json: result.to_string(),
+            })),
+        },
+    )
+    .await
+    .unwrap();
+    true
+}
+
 async fn launch(root: &Path, config: &Path) -> (Child, LocalStream) {
     let _ = std::fs::remove_file(root.join("wallet.pid"));
     let socket = root.join("host.sock");
@@ -52,6 +86,7 @@ async fn launch(root: &Path, config: &Path) -> (Child, LocalStream) {
                         mesh_llm_plugin::host_capabilities::OPENAI_EXCHANGE.into(),
                         mesh_llm_plugin::operation_binding::CAPABILITY.into(),
                         mesh_llm_plugin::host_capabilities::LOCAL_CHANNELS.into(),
+                        mesh_llm_plugin::peer_evidence::HOST_CAPABILITY.into(),
                     ],
                     settings_json: serde_json::json!({"config_path":config,"wallet_binding":"test-wallet","allow_wallet_provisioning":true}).to_string(),
                     ..Default::default()
@@ -72,8 +107,15 @@ async fn launch(root: &Path, config: &Path) -> (Child, LocalStream) {
     // Exercise the installed executable's actual host RPC path. The wallet
     // remains host-owned: terminating this utility must not launch/kill one.
     timeout(Duration::from_secs(10), async {
+        let mut published = None;
         for (attempt, expected) in ["", "", "wallet_balance"].into_iter().enumerate() {
-            let envelope = read_envelope(&mut stream).await.unwrap();
+            let envelope = loop {
+                let envelope = read_envelope(&mut stream).await.unwrap();
+                // Bonds read the node key and publish alongside wallet setup.
+                if !answer_bonds(&mut stream, &envelope, &mut published).await {
+                    break envelope;
+                }
+            };
             let Some(proto::envelope::Payload::RpcRequest(rpc)) = envelope.payload else {
                 panic!("expected bound wallet RPC");
             };
@@ -99,6 +141,12 @@ async fn launch(root: &Path, config: &Path) -> (Child, LocalStream) {
                 })),
             }).await.unwrap();
         }
+        // Without a bond, the node publishes that it has no evidence.
+        while published.is_none() {
+            let envelope = read_envelope(&mut stream).await.unwrap();
+            assert!(answer_bonds(&mut stream, &envelope, &mut published).await, "{envelope:?}");
+        }
+        assert_eq!(published, Some(serde_json::json!({"evidence": null})));
     }).await.unwrap();
     assert!(WalletPin::load(&root.join("ledger")).unwrap().is_some());
     (child, stream)
