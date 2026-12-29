@@ -7798,3 +7798,32 @@ async fn a_probe_that_outlived_its_connection_takes_no_later_ticket() {
         .unwrap();
     assert!(!f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
 }
+
+/// Mesh-LLM/ln-payments-plugin#71: a refused bill says which paid ticket it was.
+#[tokio::test]
+async fn a_refused_bill_names_the_ticket_the_seller_and_what_was_paid() {
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    let bill = Message::Settlement {
+        id: id.clone(),
+        bill: mesh_llm_payments_types::contract::FinalBill {
+            usage: mesh_llm_payments_types::metering::MeteredUsage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                cached_tokens: 0,
+            },
+            bill_msat: 2,
+            deposit_msat: 1000,
+            remaining_msat: 0,
+            settled: true,
+            invoice: None,
+        },
+    };
+    let paid = f.buyer.service.ledger.requests().unwrap()[0].spent_msat;
+    assert!(paid > 0);
+    let refused = f.buyer.channel("seller", bill).await.unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        format!("settlement for undispatched admission {id} from seller: {paid} msat paid")
+    );
+}
