@@ -1995,8 +1995,10 @@ impl Engine {
         Ok(messages)
     }
     pub fn peer_down(&self, peer: &str) {
-        // The seller's held requests go with its connection.
-        self.forget_unticketed(peer, None);
+        // The seller's held requests go with its connection, under one lock so
+        // no probe records one between this and the next connection.
+        let _handoff = self.handoff.lock_unpoisoned();
+        self.drop_unticketed(peer, None);
         // A reconnect asks again for what its requests need, and a seller that
         // restarted has lost its scope anyway: do not carry old models over.
         // Clear before `disconnect`: a new handshake cannot begin until the old one
@@ -2927,6 +2929,10 @@ impl Engine {
         if self.connected.epoch(&key.0) != epoch {
             return true;
         }
+        // The seller spoke since the probe looked: go round and hear it.
+        if self.known.lock_unpoisoned().contains(&key.0) {
+            return false;
+        }
         if self.ready_ids.lock_unpoisoned().contains_key(key) {
             return false;
         }
@@ -2980,6 +2986,10 @@ impl Engine {
     /// The seller refused the route or called it free: it holds no request
     /// there for a ticket.
     fn forget_unticketed(&self, peer: &str, model: Option<&str>) {
+        let _handoff = self.handoff.lock_unpoisoned();
+        self.drop_unticketed(peer, model);
+    }
+    fn drop_unticketed(&self, peer: &str, model: Option<&str>) {
         self.buyer_dispatch
             .lock_unpoisoned()
             .unticketed
