@@ -7846,7 +7846,7 @@ async fn a_refused_bill_names_the_ticket_the_seller_and_what_was_paid() {
     let repeat = events
         .try_recv()
         .expect("sent again, in case the first was lost");
-    assert_eq!(repeat.event_ref, event.event_ref);
+    assert_eq!(repeat.payment_hash, event.payment_hash);
 }
 
 /// Mesh-LLM/ln-payments-plugin#71: a ticket this node paid nothing for is not

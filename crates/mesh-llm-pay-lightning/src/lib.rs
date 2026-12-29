@@ -1374,8 +1374,8 @@ impl Engine {
     }
     /// Tell the lifecycle observers of a deposit this node's wallet paid for a
     /// ticket it never dispatched. Sent each time the seller's bill is
-    /// refused, so one lost on the way is sent again; the event, and so its
-    /// `event_ref`, is the same every time for observers to keep it once.
+    /// refused, so one lost on the way is sent again. Observers keep it once
+    /// per `payment_hash`; a later copy may add the settlement time.
     async fn report_unmatched(&self, id: &str, peer: &str) -> Result<()> {
         let Some(hash) = self.service.ledger.paid_deposit_hash(id)? else {
             return Ok(());
