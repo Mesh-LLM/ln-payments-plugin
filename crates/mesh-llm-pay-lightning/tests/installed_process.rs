@@ -26,11 +26,12 @@ fn install(root: &Path) -> PathBuf {
         .unwrap();
     tar.into_inner().unwrap().finish().unwrap();
     let options = PluginInstallOptions {
-        bundled_plugins_dir: None,
         store_root: root.join("store"),
         install_root: root.join("installed"),
         catalog_url: "http://unused.invalid".into(),
         target: PluginTarget::current().unwrap(),
+        // The MeshLLM release of the pinned SDK revision.
+        host_version: "0.81.0".into(),
     };
     let outcome =
         install_plugin_archive("pay-lightning", "0.1.0", &archive, &options, &mut |_| {}).unwrap();
