@@ -2709,6 +2709,7 @@ impl Engine {
         }
         let start = tokio::time::Instant::now();
         let until = start + deadline;
+        let probe_epoch = self.connected.epoch(peer);
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -2802,15 +2803,14 @@ impl Engine {
                 && !self.buy_peers.contains(peer)
                 && !self.known.lock_unpoisoned().contains(peer);
             if unknown && self.is_free_peer_cached(peer) {
-                if !ended
-                    && !self.note_unticketed(
-                        &key,
-                        exchange,
-                        attempt,
-                        audit_attempt_id.is_some(),
-                        request,
-                    )
-                {
+                if !self.note_unticketed(
+                    &key,
+                    exchange,
+                    attempt,
+                    audit_attempt_id.is_some(),
+                    request,
+                    probe_epoch,
+                ) {
                     continue;
                 }
                 return Ok(OpenAiExchangeDecision::default());
@@ -2836,6 +2836,7 @@ impl Engine {
                         attempt,
                         audit_attempt_id.is_some(),
                         request,
+                        probe_epoch,
                     ) {
                         continue;
                     }
@@ -2917,11 +2918,15 @@ impl Engine {
         attempt: Option<u64>,
         audited: bool,
         request: Option<&str>,
+        epoch: u64,
     ) -> bool {
         let Some(exchange) = exchange else {
             return true;
         };
         let _handoff = self.handoff.lock_unpoisoned();
+        if self.connected.epoch(&key.0) != epoch {
+            return true;
+        }
         if self.ready_ids.lock_unpoisoned().contains_key(key) {
             return false;
         }

@@ -7767,3 +7767,34 @@ async fn a_dropped_connection_forgets_the_request_sent_without_a_ticket() {
         .unwrap();
     assert!(!f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
 }
+
+/// Mesh-LLM/ln-payments-plugin#69: a probe still waiting when the connection
+/// drops records nothing for the next connection's ticket.
+#[tokio::test(start_paused = true)]
+async fn a_probe_that_outlived_its_connection_takes_no_later_ticket() {
+    let mut f = Fixture::new();
+    f.buyer.buy_peers.clear();
+    f.buyer
+        .set_free_peer_probe(std::time::Duration::from_millis(50));
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let (decision, ()) = tokio::join!(
+        f.buyer.buyer_wait(
+            "seller",
+            "model",
+            Some("stale"),
+            std::time::Duration::from_secs(10),
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            f.buyer.peer_down("seller");
+        }
+    );
+    assert_eq!(decision.unwrap().decision, Decision::Abstain);
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    assert!(!f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
+}
