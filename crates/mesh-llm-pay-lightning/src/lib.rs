@@ -506,6 +506,22 @@ pub struct Engine {
     pub buying: BTreeMap<String, Pricing>,
     pub buy_peers: BTreeSet<String>,
 }
+/// A lifecycle publisher that reports each paid deposit once, as the ledger
+/// records it. A ledger that cannot say reports nothing.
+fn deposit_once_lifecycle(service: &Arc<PaymentService>) -> lifecycle::Lifecycle {
+    let lifecycle = lifecycle::Lifecycle::default();
+    let service = service.clone();
+    lifecycle.report_deposits_once(move |id| {
+        service
+            .ledger
+            .first_deposit_report(id)
+            .unwrap_or_else(|error| {
+                crate::diagnostics::record_error(&error);
+                false
+            })
+    });
+    lifecycle
+}
 impl Engine {
     pub fn new(
         service: Arc<PaymentService>,
@@ -541,7 +557,7 @@ impl Engine {
             ready_ids: Default::default(),
             buyer_dispatch: std::sync::Mutex::new(BuyerDispatchState::new(WANTED_PEERS)),
             refused: Default::default(),
-            lifecycle: Default::default(),
+            lifecycle: deposit_once_lifecycle(&service),
             changed: Default::default(),
             receipt_schedule: Default::default(),
             service,
@@ -1339,6 +1355,41 @@ impl Engine {
             .await;
         matches!(budget.intent, PaymentIntent::AllowPaid { .. }) && budget.available_msat > 0
     }
+    /// Whether ticket `id` may be spent although `buyer_enabled` says nothing
+    /// is left: the policy still buys from `peer`, and what used the budget up
+    /// is this ticket's own deposit.
+    async fn paid_for(&self, peer: &str, id: &str) -> bool {
+        if !self.buy_peers.is_empty() && !self.buy_peers.contains(peer) {
+            return false;
+        }
+        let budget = self
+            .service
+            .routing_budget(RoutingBudgetRequest {
+                request_intent: None,
+            })
+            .await;
+        matches!(budget.intent, PaymentIntent::AllowPaid { .. })
+            && self
+                .service
+                .ledger
+                .budget_covers_deposit(id, mesh_llm_wallet::now_ms())
+                .unwrap_or(false)
+    }
+    /// Whether a ready ticket for `key` is one `paid_for` lets through.
+    async fn holds_paid_ticket(&self, key: &(String, String)) -> bool {
+        let ids: Vec<String> = self
+            .ready_ids
+            .lock_unpoisoned()
+            .get(key)
+            .map(|queue| queue.iter().cloned().collect())
+            .unwrap_or_default();
+        for id in ids {
+            if self.paid_for(&key.0, &id).await {
+                return true;
+            }
+        }
+        false
+    }
     /// The most one admission with `peer` may cost, or why it is refused. The
     /// seller's rates are bounded by the model's configured ceiling when there
     /// is one, else by the spending policy's rate ceiling. Rates above it are
@@ -1848,16 +1899,46 @@ impl Engine {
             return None;
         }
         let key = (peer.to_owned(), model.to_owned());
+        if self.holds_paid_ticket(&key).await {
+            return None;
+        }
         if self.buyer_ready.lock_unpoisoned().contains(&key)
             || self
                 .service
                 .ledger
-                .has_open_metered_admission(peer, model)
+                .has_unfinished_metered_admission(peer, model)
                 .unwrap_or(true)
         {
             return Some(payment_required());
         }
         Some(OpenAiExchangeDecision::default())
+    }
+    /// Ticket `id` stays unspent because `exchange` was refused: report its paid
+    /// deposit there.
+    fn report_refused(&self, id: &str, exchange: Option<&str>, peer: &str, attempt: Option<u64>) {
+        if let Some(exchange) = exchange {
+            self.lifecycle
+                .payer_deposit_refused(id, exchange, Some(peer), attempt);
+        }
+    }
+    /// `report_refused` for a route refused before any claim: the ticket it
+    /// would have spent is the first open one ready for `peer` and `model`.
+    pub fn report_refused_route(
+        &self,
+        peer: &str,
+        model: &str,
+        exchange: Option<&str>,
+        attempt: Option<u64>,
+    ) {
+        let ids: Vec<String> = self
+            .ready_ids
+            .lock_unpoisoned()
+            .get(&(peer.to_owned(), model.to_owned()))
+            .map(|queue| queue.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Some(id) = ids.into_iter().find(|id| self.ticket_open(id)) {
+            self.report_refused(&id, exchange, peer, attempt);
+        }
     }
     /// Remember that `key`'s seller rates were refused, unless the record is
     /// full or the model name is implausibly long (a seller can send any name).
@@ -2016,23 +2097,16 @@ impl Engine {
                 }
                 id
             };
-            let still_open = self
-                .service
-                .ledger
-                .request_state(&id)
-                .ok()
-                .flatten()
-                .as_deref()
-                == Some("approved")
-                && !self
-                    .service
-                    .ledger
-                    .is_metered_dispatched(&id)
-                    .unwrap_or(false);
-            if still_open {
+            if self.ticket_open(&id) {
                 return Some(id);
             }
         }
+    }
+    /// Whether ticket `id` can still be spent.
+    fn ticket_open(&self, id: &str) -> bool {
+        let ledger = &self.service.ledger;
+        ledger.request_state(id).ok().flatten().as_deref() == Some("approved")
+            && !ledger.is_metered_dispatched(id).unwrap_or(false)
     }
     fn push_ready_ticket_front(&self, key: (String, String), id: String) {
         self.ready_ids
@@ -2110,8 +2184,18 @@ impl Engine {
         audit_attempt_id: Option<Option<String>>,
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
-        ensure!(self.buyer_enabled(peer).await, "seller not authorized");
         let key = (peer.to_owned(), model.to_owned());
+        ensure!(
+            self.buy_peers.is_empty() || self.buy_peers.contains(peer),
+            "seller not authorized"
+        );
+        // Nothing left to spend, such as the one paid ticket another request
+        // took: refuse payment, so the host tries the next seller.
+        if !self.buyer_enabled(peer).await && !self.holds_paid_ticket(&key).await {
+            // The budget may have run out since the route was selected.
+            self.report_refused_route(peer, model, exchange, attempt);
+            return Ok(payment_required());
+        }
         let start = tokio::time::Instant::now();
         let until = start + deadline;
         loop {
@@ -2128,13 +2212,15 @@ impl Engine {
                 return Ok(payment_required());
             }
             if let Some(refusal) = self.rate_refusal(peer, model)? {
+                self.report_refused_route(peer, model, exchange, attempt);
                 return Ok(refusal);
             }
             let epoch = self.connected.epoch(peer);
             if let Some(id) = self.pop_ready_ticket(&key) {
                 // The policy may have changed while this request waited for
                 // Ready: claim the ticket only if buying is still permitted.
-                if !self.buyer_enabled(peer).await {
+                if !self.buyer_enabled(peer).await && !self.paid_for(peer, &id).await {
+                    self.report_refused(&id, exchange, peer, attempt);
                     self.return_ready_ticket(key, id, epoch);
                     return Ok(payment_required());
                 }
@@ -2143,6 +2229,7 @@ impl Engine {
                 // arrives meanwhile cannot slip past it.
                 let refusal = self.ready_refusal(peer, model, &id);
                 if !matches!(refusal, Ok(None)) {
+                    self.report_refused(&id, exchange, peer, attempt);
                     self.return_ready_ticket(key, id, epoch);
                     return refusal.map(|refusal| refusal.unwrap_or_else(payment_required));
                 }
