@@ -278,7 +278,10 @@ impl PaymentService {
     ) -> Result<Transaction, PayError> {
         let payment = tokio::time::timeout(
             self.payment_submit_timeout,
-            wallet.pay(&charge.invoice, charge.amount_msat, charge.max_total_msat),
+            crate::payment_ids::REQUEST_ID.scope(
+                charge.request_id.clone(),
+                wallet.pay(&charge.invoice, charge.amount_msat, charge.max_total_msat),
+            ),
         )
         .await
         .map_err(|_| {
