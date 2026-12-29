@@ -458,6 +458,9 @@ struct BuyerDispatchState {
     /// the free-peer probe, oldest first. A paid seller holds such a request
     /// for its ticket, so the next `Ready` for the route belongs to it.
     unticketed: VecDeque<UnticketedSend>,
+    /// One such request went unrecorded for want of room: a lone one can no
+    /// longer be told apart, so no late ticket is claimed until a restart.
+    unticketed_overflowed: bool,
 }
 
 struct UnticketedSend {
@@ -485,6 +488,7 @@ impl BuyerDispatchState {
             audit_by_ticket: Recent::new(AUDIT_GATE_CAP),
             audit_by_exchange: Recent::new(AUDIT_GATE_CAP),
             unticketed: VecDeque::new(),
+            unticketed_overflowed: false,
         }
     }
 }
@@ -1607,7 +1611,7 @@ impl Engine {
         }
         // The buying policy, as `buyer_wait` checks it before claiming a ticket.
         let may_spend = (self.buyer_enabled(peer).await || self.paid_for(peer, &id).await)
-            && self.ready_refusal(peer, &terms.model, &id)?.is_none();
+            && matches!(self.ready_refusal(peer, &terms.model, &id), Ok(None));
         if self.ready_seen.lock_unpoisoned().insert(&id) {
             let _handoff = self.handoff.lock_unpoisoned();
             // A ledger error falls through: the ticket queues as it would have.
@@ -1991,6 +1995,8 @@ impl Engine {
         Ok(messages)
     }
     pub fn peer_down(&self, peer: &str) {
+        // The seller's held requests go with its connection.
+        self.forget_unticketed(peer, None);
         // A reconnect asks again for what its requests need, and a seller that
         // restarted has lost its scope anyway: do not carry old models over.
         // Clear before `disconnect`: a new handshake cannot begin until the old one
@@ -2930,7 +2936,7 @@ impl Engine {
                 ambiguous = true;
             }
         }
-        // Full: this one goes unrecorded, and its route's others stay ambiguous.
+        dispatch.unticketed_overflowed |= dispatch.unticketed.len() >= UNTICKETED_CAP;
         if dispatch.unticketed.len() < UNTICKETED_CAP {
             dispatch.unticketed.push_back(UnticketedSend {
                 peer: key.0.clone(),
@@ -2950,6 +2956,9 @@ impl Engine {
     fn take_unticketed(&self, peer: &str, model: &str) -> Option<UnticketedSend> {
         let refused = self.refused_requests.lock_unpoisoned();
         let mut dispatch = self.buyer_dispatch.lock_unpoisoned();
+        if dispatch.unticketed_overflowed {
+            return None;
+        }
         let at = dispatch
             .unticketed
             .iter()

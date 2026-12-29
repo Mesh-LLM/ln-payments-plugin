@@ -7753,3 +7753,17 @@ async fn a_route_the_seller_refused_forgets_the_request_sent_without_a_ticket() 
         .unwrap();
     assert!(!f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
 }
+
+/// Mesh-LLM/ln-payments-plugin#69: a request sent before the seller's
+/// connection dropped takes no ticket of the next connection.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_connection_forgets_the_request_sent_without_a_ticket() {
+    let mut f = Fixture::new();
+    let id = sent_before_the_answer(&mut f, &["only"], false).await;
+    f.buyer.peer_down("seller");
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    assert!(!f.buyer.service.ledger.is_metered_dispatched(&id).unwrap());
+}
